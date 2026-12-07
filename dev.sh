@@ -25,7 +25,8 @@ ln -s "$WEB/node_modules" "$RUN/node_modules"
 rm -rf "$RUN/src/demo"
 ln -s "$DEMO/src" "$RUN/src/demo"
 cp "$DEMO/vite.demo.config.ts" "$RUN/vite.demo.config.ts"
-sed -i 's#src="/src/main.tsx"#src="/src/demo/entry.ts"#' "$RUN/index.html"
+sed -i.bak 's#src="/src/main.tsx"#src="/src/demo/entry.ts"#' "$RUN/index.html"
+rm -f "$RUN/index.html.bak"
 (cd "$RUN" && npx msw init public --no-save >/dev/null)
 cd "$RUN"
 exec npx vite --config vite.demo.config.ts --port "$PORT" --strictPort --host 127.0.0.1

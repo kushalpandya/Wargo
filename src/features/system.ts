@@ -151,6 +151,8 @@ const drives: Drive[] = [
     ],
     used: 182 * GB + 6 * MB,
     total: 915 * GB + 511 * MB,
+    health: { status: "ok", wearPct: 3, powerOnHours: 9_412, sparePct: 100 },
+    trim: "on",
   },
   {
     name: "sda",
@@ -164,6 +166,7 @@ const drives: Drive[] = [
     partitions: [{ name: "sda1", size: 7.2 * TB, label: "DATA", mounts: ["/DATA"] }],
     used: 4.9 * TB,
     total: 7.2 * TB,
+    health: { status: "ok", powerOnHours: 21_830 },
   },
   {
     name: "sdb",
@@ -177,6 +180,8 @@ const drives: Drive[] = [
     partitions: [{ name: "sdb1", size: 7.2 * TB, label: "Backup", mounts: ["/mnt/backup"] }],
     used: 3.1 * TB,
     total: 7.2 * TB,
+    // An older drive that has started remapping sectors: still passing, worth watching.
+    health: { status: "warn", powerOnHours: 34_106, notes: ["8 reallocated sectors"] },
   },
   {
     name: "sdc",

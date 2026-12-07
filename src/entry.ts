@@ -13,6 +13,9 @@ async function start() {
   await worker.start({
     serviceWorker: { url: `${base}mockServiceWorker.js`, options: { scope: base } },
     quiet: true,
+    // Pages, scripts and icons load as usual; every /api/ request is
+    // answered (worker.ts ends with a catch-all), so nothing else to warn about.
+    onUnhandledFrame: "bypass",
   });
   mountBanner();
   installDownloads();

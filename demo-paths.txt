@@ -1,6 +1,8 @@
 /api/*
 /api/appearance
 /api/audit
+/api/audit/:id
+/api/audit/:id/log
 /api/auth/login
 /api/auth/logout
 /api/auth/me
@@ -19,6 +21,7 @@
 /api/auth/totp/disable
 /api/auth/totp/enable
 /api/auth/totp/setup
+/api/brew/settings
 /api/capabilities
 /api/containers
 /api/containers/:id
@@ -37,6 +40,7 @@
 /api/files/roots
 /api/files/upload/:id
 /api/integrations
+/api/integrations/:name/enabled
 /api/integrations/:name/test
 /api/integrations/discover
 /api/integrations/plex
@@ -55,6 +59,17 @@
 /api/launcher/tiles
 /api/launcher/tiles/:id
 /api/launcher/tiles/reorder
+/api/mcp/agents
+/api/mcp/agents/:id
+/api/mcp/approvals
+/api/mcp/approvals/:id
+/api/mcp/approvals/:id/approve
+/api/mcp/approvals/:id/deny
+/api/mcp/settings
+/api/notifications
+/api/notifications/clear
+/api/notifications/push
+/api/notifications/settings
 /api/pkg/backend
 /api/pkg/check
 /api/pkg/log
@@ -83,6 +98,7 @@
 /api/system/storage
 /api/term
 /api/term/:id
+/api/transmission/settings
 /api/transmission/torrents
 /api/transmission/torrents/:id
 /api/transmission/torrents/:id/:action

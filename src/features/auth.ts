@@ -8,6 +8,9 @@ import { persisted } from "../core/store";
 import { DAY, HOUR, MIN } from "../core/rand";
 import { DEMO_USER, HOST } from "./host";
 import { plexStatus, prowlarrStatus, transmissionStatus } from "./integrations";
+import { updateIntervalMs } from "./checks";
+import { mcpEnabled } from "./mcp";
+import { removeFinished } from "./torrents";
 
 const session = persisted("session", () => ({ authenticated: false, since: 0 }));
 const account = persisted("account", () => ({
@@ -157,11 +160,13 @@ export const authHandlers = [
       version: `${__WARGO_DEMO_REF__} (demo)`,
       elevation: { sudo: true, passkey: false },
       container: false,
-      docker: { available: true, version: "27.3.1", apiVersion: "1.47", compose: true, updateCheckIntervalMs: 6 * HOUR, icons: true },
-      // Follows Settings -> Integrations (disconnecting hides Torrents parts).
-      prowlarr: (({ available, configured, hasTransmissionClient, version, error }) => ({ available, configured, hasTransmissionClient, version, error }))(prowlarrStatus()),
-      transmission: (({ available, configured, version, error }) => ({ available, configured, version, error }))(transmissionStatus()),
-      plex: (({ available, configured, version, error }) => ({ available, configured, version, error }))(plexStatus()),
+      docker: { available: true, version: "27.3.1", apiVersion: "1.47", compose: true, updateCheckIntervalMs: updateIntervalMs(), icons: true },
+      // Follows Settings -> Integrations: switched off counts as not set up,
+      // which hides the Torrents parts and the Plex card.
+      prowlarr: (({ available, configured, enabled, hasTransmissionClient, version, error }) => ({ available, configured: configured && enabled, hasTransmissionClient: available && hasTransmissionClient, version, error }))(prowlarrStatus()),
+      transmission: (({ available, configured, enabled, version, error }) => ({ available, configured: configured && enabled, version, error, removeFinished: removeFinished() }))(transmissionStatus()),
+      plex: (({ available, configured, enabled, version, error }) => ({ available, configured: configured && enabled, version, error }))(plexStatus()),
+      mcp: { enabled: mcpEnabled() },
       pkg: { backend: "apt", available: true, distro: "debian" },
       files: {
         roots: [

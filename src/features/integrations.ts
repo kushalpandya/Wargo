@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings → Integrations: the Prowlarr, Transmission and Plex connections.
-// Secrets are never stored or returned, only "a key is saved" flags.
+// Secrets are never stored or returned, only "a key is saved" flags. Each
+// can be switched off from its card header, which keeps the address and
+// secret but makes Wargo act as if it were not set up.
 import { delay, type RequestHandler, type WebSocketHandler } from "msw";
 import type {
   Discovery,
@@ -12,18 +14,20 @@ import type {
   TransmissionStatus,
 } from "@/features/torrents/api";
 import { api, badRequest, body, fail, json, notFound } from "../core/http";
+import { refresh } from "../core/bus";
 import { persisted } from "../core/store";
 import { CONTAINERS, HOME } from "./host";
 import { setPlexConnected } from "./plex";
+import { recordAudit } from "./settings";
 
 export const PROWLARR_VERSION = "1.28.2.4885";
 export const TRANSMISSION_VERSION = "4.0.6 (38c164933e)";
 export const PLEX_VERSION = "1.41.3.9314-a0bfb8370";
 
 interface Saved {
-  prowlarr: { url: string; hasKey: boolean };
-  transmission: { url: string; username: string; hasPassword: boolean };
-  plex?: { url: string; hasToken: boolean };
+  prowlarr: { url: string; hasKey: boolean; disabled?: boolean };
+  transmission: { url: string; username: string; hasPassword: boolean; disabled?: boolean };
+  plex?: { url: string; hasToken: boolean; disabled?: boolean };
 }
 
 const saved = persisted<Saved>("integrations", () => ({
@@ -91,8 +95,8 @@ const badURL = () => badRequest("URL must be an http(s) address like http://127.
 
 export function prowlarrStatus(): ProwlarrStatus {
   const p = saved.get().prowlarr;
-  const out: ProwlarrStatus = { url: p.url, hasApiKey: p.hasKey, configured: !!p.url && p.hasKey, available: false, hasTransmissionClient: false };
-  if (!out.configured) return out;
+  const out: ProwlarrStatus = { url: p.url, enabled: !p.disabled, hasApiKey: p.hasKey, configured: !!p.url && p.hasKey, available: false, hasTransmissionClient: false };
+  if (!out.configured || !out.enabled) return out;
   const err = reaches(p.url, "prowlarr");
   if (err) return { ...out, error: err };
   return { ...out, available: true, version: PROWLARR_VERSION, hasTransmissionClient: true, transmissionClient: CLIENT_HINT };
@@ -100,8 +104,8 @@ export function prowlarrStatus(): ProwlarrStatus {
 
 export function transmissionStatus(): TransmissionStatus {
   const t = saved.get().transmission;
-  const out: TransmissionStatus = { url: t.url, username: t.username, hasPassword: t.hasPassword, configured: !!t.url, available: false };
-  if (!out.configured) return out;
+  const out: TransmissionStatus = { url: t.url, enabled: !t.disabled, username: t.username, hasPassword: t.hasPassword, configured: !!t.url, available: false };
+  if (!out.configured || !out.enabled) return out;
   const err = reaches(t.url, "transmission");
   if (err) return { ...out, error: err };
   return { ...out, available: true, version: TRANSMISSION_VERSION };
@@ -111,8 +115,8 @@ const plexSaved = () => saved.get().plex ?? { url: "http://127.0.0.1:32400", has
 
 export function plexStatus(): PlexStatus {
   const p = plexSaved();
-  const out: PlexStatus = { url: p.url, hasToken: p.hasToken, configured: !!p.url && p.hasToken, available: false };
-  if (!out.configured) return out;
+  const out: PlexStatus = { url: p.url, enabled: !p.disabled, hasToken: p.hasToken, configured: !!p.url && p.hasToken, available: false };
+  if (!out.configured || !out.enabled) return out;
   const err = reaches(p.url, "plex");
   if (err) return { ...out, error: err };
   return { ...out, available: true, version: PLEX_VERSION };
@@ -122,6 +126,8 @@ setPlexConnected(() => plexStatus().available);
 const status = (): IntegrationsStatus => ({ prowlarr: prowlarrStatus(), transmission: transmissionStatus(), plex: plexStatus() });
 
 const PLEX_PREFS = `${HOME}/stacks/media/plex/config/Library/Application Support/Plex Media Server/Preferences.xml`;
+/** A Plex Media Server package left installed from before the container (its service is stopped). */
+const NATIVE_PLEX_PREFS = "/var/lib/plexmediaserver/Library/Application Support/Plex Media Server/Preferences.xml";
 
 const CONFIG_PATH = `${HOME}/stacks/media/prowlarr/config.xml`;
 
@@ -131,9 +137,12 @@ function discovery(): Discovery {
   const px = container("plex");
   const d: Discovery = { docker: { available: true }, prowlarr: [], transmission: [], plex: [] };
   // Plex runs on the host network: no published ports, so 127.0.0.1.
-  if (px) d.plex.push({ container: px.name, image: px.image, state: px.state, url: `http://127.0.0.1:${px.port}`, configPath: PLEX_PREFS, configReadable: true });
+  if (px) d.plex.push({ source: "container", container: px.name, image: px.image, state: px.state, url: `http://127.0.0.1:${px.port}`, configPath: PLEX_PREFS, configReadable: true });
+  // Found by its config file, owned by the plex user, so Wargo can't read it.
+  d.plex.push({ source: "native", container: "Native install", image: "", state: "", note: "Installed, but not answering on its default port", configPath: NATIVE_PLEX_PREFS, configReadable: false });
   if (pw)
     d.prowlarr.push({
+      source: "container",
       container: pw.name,
       image: pw.image,
       state: pw.state,
@@ -141,7 +150,7 @@ function discovery(): Discovery {
       configPath: CONFIG_PATH,
       configReadable: true,
     });
-  if (tr) d.transmission.push({ container: tr.name, image: tr.image, state: tr.state, url: `http://127.0.0.1:${tr.port}/transmission/rpc` });
+  if (tr) d.transmission.push({ source: "container", container: tr.name, image: tr.image, state: tr.state, url: `http://127.0.0.1:${tr.port}/transmission/rpc` });
   if (prowlarrStatus().available)
     d.transmissionFromProwlarr = {
       name: CLIENT_HINT.name,
@@ -177,7 +186,7 @@ export const handlers: (RequestHandler | WebSocketHandler)[] = [
     const u = normalizeURL(inp.url ?? "", "");
     if (u === null) return badURL();
     saved.update((s) => {
-      s.prowlarr = u ? { url: u, hasKey: s.prowlarr.hasKey || !!inp.apiKey?.trim() } : { url: "", hasKey: false };
+      s.prowlarr = u ? { url: u, hasKey: s.prowlarr.hasKey || !!inp.apiKey?.trim(), disabled: s.prowlarr.disabled } : { url: "", hasKey: false };
     });
     return json(prowlarrStatus());
   }),
@@ -188,7 +197,7 @@ export const handlers: (RequestHandler | WebSocketHandler)[] = [
     if (u === null) return badURL();
     saved.update((s) => {
       s.transmission = u
-        ? { url: u, username: (inp.username ?? "").trim(), hasPassword: s.transmission.hasPassword || !!inp.password }
+        ? { url: u, username: (inp.username ?? "").trim(), hasPassword: s.transmission.hasPassword || !!inp.password, disabled: s.transmission.disabled }
         : { url: "", username: "", hasPassword: false };
     });
     return json(transmissionStatus());
@@ -199,7 +208,7 @@ export const handlers: (RequestHandler | WebSocketHandler)[] = [
     const u = normalizeURL(inp.url ?? "", "");
     if (u === null) return badRequest("URL must be an http(s) address like http://127.0.0.1:32400");
     saved.update((s) => {
-      s.plex = u ? { url: u, hasToken: plexSaved().hasToken || !!inp.token?.trim() } : { url: "", hasToken: false };
+      s.plex = u ? { url: u, hasToken: plexSaved().hasToken || !!inp.token?.trim(), disabled: plexSaved().disabled } : { url: "", hasToken: false };
     });
     return json(plexStatus());
   }),
@@ -210,9 +219,33 @@ export const handlers: (RequestHandler | WebSocketHandler)[] = [
     const u = normalizeURL(inp.url?.trim() || plexSaved().url || "http://127.0.0.1:32400", "");
     if (u === null) return badURL();
     saved.update((s) => {
-      s.plex = { url: u, hasToken: true };
+      s.plex = { url: u, hasToken: true, disabled: plexSaved().disabled };
     });
     return json(plexStatus());
+  }),
+
+  api.put("/api/integrations/:name/enabled", async ({ request, params }) => {
+    const name = String(params.name);
+    const labels: Record<string, string> = { prowlarr: "Prowlarr", transmission: "Transmission", plex: "Plex" };
+    if (!labels[name]) return notFound();
+    const inp = await body<{ enabled?: boolean }>(request);
+    if (typeof inp.enabled !== "boolean") return badRequest("enabled is required");
+    const on = inp.enabled;
+    const statusOf = () => (name === "prowlarr" ? prowlarrStatus() : name === "transmission" ? transmissionStatus() : plexStatus());
+    const cur = name === "plex" ? plexSaved() : saved.get()[name as "prowlarr" | "transmission"];
+    if (!cur.url) {
+      if (!on) return fail(409, "not_configured", `${labels[name]} is not set up`);
+      return json(statusOf());
+    }
+    if (!cur.disabled === on) return json(statusOf());
+    saved.update((s) => {
+      if (name === "plex") s.plex = { ...plexSaved(), disabled: !on };
+      else s[name as "prowlarr" | "transmission"].disabled = !on;
+    });
+    recordAudit({ action: `integrations.${name}.${on ? "enable" : "disable"}`, target: cur.url });
+    // Open Torrents pages stop (or start) showing the list.
+    if (name === "transmission") refresh("transmission");
+    return json(statusOf());
   }),
 
   api.post("/api/integrations/:name/test", async ({ request, params }) => {
@@ -255,7 +288,7 @@ export const handlers: (RequestHandler | WebSocketHandler)[] = [
     const u = normalizeURL(inp.url?.trim() || saved.get().prowlarr.url || "http://127.0.0.1:9696", "");
     if (u === null) return badURL();
     saved.update((s) => {
-      s.prowlarr = { url: u, hasKey: true };
+      s.prowlarr = { url: u, hasKey: true, disabled: s.prowlarr.disabled };
     });
     return json(prowlarrStatus());
   }),

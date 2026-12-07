@@ -10,9 +10,9 @@ import { refresh, topic } from "../core/bus";
 import { requireApproval } from "../core/elevation";
 import { startJob, type JobSnapshot, type JobStep } from "../core/jobs";
 import { persisted } from "../core/store";
-import { DAY, GB, HOUR, MIN } from "../core/rand";
+import { GB, HOUR, MIN } from "../core/rand";
 import { HOST } from "./host";
-import { recordAudit } from "./settings";
+import { prevUpgradeStart, provideLogs, recordAudit, upgradeRunId } from "./settings";
 
 const KB = 1000;
 const NEW_KERNEL = "linux-image-6.1.0-29-amd64";
@@ -81,11 +81,7 @@ function checkResult(updates: PkgUpdate[], at: number, durationMs: number): Chec
   return { at: new Date(at).toISOString(), durationMs, updates: u, extras: FLATPAK, downloadSize: u.reduce((a, x) => a + x.size, 0) };
 }
 
-const runId = (t: number) => {
-  const d = new Date(t);
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
-};
+const runId = upgradeRunId;
 
 function record(id: string, packages: number, start: number, end: number | undefined): RunRecord {
   return {
@@ -112,12 +108,14 @@ interface State {
   logs: Record<string, string[]>;
   /** A run that was going when the page closed (finished on next load). */
   inflight?: RunRecord;
+  /** The audit entry that run started with, so its end can point at it. */
+  inflightAudit?: number;
 }
 
 function initial(): State {
   const now = Date.now();
   // The previous upgrade, 11 days ago (19 packages).
-  const prevStart = now - 11 * DAY - 23 * HOUR;
+  const prevStart = prevUpgradeStart(now);
   const prevId = runId(prevStart);
   const prev: RunRecord = {
     ...record(prevId, 19, prevStart, prevStart + 3 * MIN + 12_000),
@@ -157,6 +155,12 @@ function initial(): State {
 }
 
 const state = persisted<State>("pkg", initial, 1);
+
+// The audit log's "Open full log" reads the run logs kept here.
+provideLogs((path) => {
+  const id = path.startsWith(LOG_DIR + "/") && path.endsWith(".log") ? path.slice(LOG_DIR.length + 1, -4) : "";
+  return state.get().logs[id] ?? null;
+});
 
 // Live run (in memory; jobs don't survive a reload).
 let running: { job: JobSnapshot; rec: RunRecord } | null = null;
@@ -347,6 +351,7 @@ function finishRun(rec: RunRecord, ups: PkgUpdate[], lines: string[]) {
       ? { configFiles: [{ path: "/etc/ssh/sshd_config.dpkg-dist", modTime: new Date(end - 8_000).toISOString(), new: true }] }
       : {}),
   };
+  const ref = state.get().inflightAudit;
   state.update((s) => {
     s.pending = [];
     // Show the list as freshly emptied (same time as the run, so the result stays visible).
@@ -355,8 +360,18 @@ function finishRun(rec: RunRecord, ups: PkgUpdate[], lines: string[]) {
     s.reboot = done.rebootRequired ? { required: true, reason: done.rebootReason } : s.reboot;
     s.logs = { [done.id]: [...lines, "Wargo: upgrade finished with exit status 0"] };
     delete s.inflight;
+    delete s.inflightAudit;
   });
-  recordAudit({ action: "pkg.upgrade.finished", target: done.unit, result: "ok", system: true, details: { backend: "apt", packages: done.packages, upgraded: done.upgraded } });
+  recordAudit({
+    action: "pkg.upgrade.finished",
+    target: done.unit,
+    result: "ok",
+    job: true,
+    ref,
+    durationMs: end - Date.parse(done.startedAt),
+    output: { log: done.log },
+    details: { backend: "apt", packages: done.packages, upgraded: done.upgraded },
+  });
 }
 
 // A run interrupted by a page reload finishes "in the background".
@@ -434,11 +449,14 @@ export const handlers: (RequestHandler | WebSocketHandler)[] = [
     state.update((s) => {
       s.inflight = rec;
     });
-    recordAudit({
+    const started = recordAudit({
       action: "pkg.upgrade",
       target,
       elevation: "sudo",
       details: { argv: ["systemd-run", `--unit=${rec.unit}`, "--collect", "--", WARGO, "helper", "pkg-run", "--", ...UPGRADE_ARGV] },
+    });
+    state.update((s) => {
+      s.inflightAudit = started;
     });
     refresh("pkg");
     return json(job);

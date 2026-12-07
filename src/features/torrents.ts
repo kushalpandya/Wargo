@@ -1,14 +1,27 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Torrents: Prowlarr search over a few made-up public indexers (only legal
 // content: Linux ISOs, open movies, public-domain films, CC music, open
-// datasets) and a Transmission whose downloads progress live.
+// datasets) and a Transmission whose downloads progress live. With "Remove
+// torrents when they finish" on, finished ones leave the list (their files
+// stay), like the server's poller.
 import { delay, type RequestHandler, type WebSocketHandler } from "msw";
-import type { Category, IndexerError, IndexerRef, SearchResponse, SearchResult, Torrent, TorrentStatus, TransmissionPayload } from "@/features/torrents/api";
+import type {
+  Category,
+  IndexerError,
+  IndexerRef,
+  SearchResponse,
+  SearchResult,
+  Torrent,
+  TorrentStatus,
+  TransmissionPayload,
+  TransmissionSettings,
+} from "@/features/torrents/api";
 import { api, badRequest, body, fail, json, query } from "../core/http";
 import { refresh, topic } from "../core/bus";
 import { persisted } from "../core/store";
 import { DAY, GB, MB, MIN, TB, Walk, seeded } from "../core/rand";
 import { prowlarrStatus, transmissionStatus } from "./integrations";
+import { recordAudit } from "./settings";
 
 // ---------------------------------------------------------------------------
 // Hashing helpers
@@ -516,6 +529,28 @@ function initial(): TrState {
 }
 
 const tr = persisted<TrState>("transmission", initial);
+const prefs = persisted<TransmissionSettings>("transmission.prefs", () => ({ removeFinished: false }));
+
+/** Whether finished torrents are removed automatically (echoed in capabilities). */
+export const removeFinished = () => prefs.get().removeFinished;
+
+/** Complete, stopped or seeding, and no local error: as finished() in internal/integrations/autoremove.go. */
+const isFinished = (t: Stored) => (t.status === "stopped" || t.status === "seed-wait" || t.status === "seeding") && t.done >= t.size && t.error !== 3;
+
+/** Removes finished torrents from the list, never their files, when the setting is on. */
+function autoRemove() {
+  if (!removeFinished()) return;
+  const gone = tr.get().torrents.filter(isFinished);
+  if (!gone.length) return;
+  tr.update((s) => {
+    s.torrents = s.torrents.filter((t) => !isFinished(t));
+  });
+  recordAudit({ action: "transmission.autoremove", target: "background", system: true });
+  for (const t of gone) {
+    rates.delete(t.id);
+    recordAudit({ action: "transmission.remove", target: t.hash, system: true, details: { name: t.name, automatic: true, deleteData: false } });
+  }
+}
 
 /** Live speeds per torrent (not saved). */
 const down = new Map<number, Walk>();
@@ -595,6 +630,7 @@ function view(t: Stored): Torrent {
 export function currentTorrents(): Torrent[] {
   if (!transmissionStatus().available) return [];
   advance();
+  autoRemove();
   return tr.get().torrents.map(view);
 }
 
@@ -602,6 +638,7 @@ function payload(): TransmissionPayload {
   const st = transmissionStatus();
   if (!st.available) return { torrents: [], stats: { downloadSpeed: 0, uploadSpeed: 0, activeTorrentCount: 0, pausedTorrentCount: 0 }, error: st.error ?? "Transmission is not configured", at: new Date().toISOString() };
   advance();
+  autoRemove();
   const s = tr.get();
   const torrents = s.torrents.map(view);
   return {
@@ -765,6 +802,20 @@ export const handlers: (RequestHandler | WebSocketHandler)[] = [
   }),
 
   // --- Transmission ---
+  api.get("/api/transmission/settings", () => json(prefs.get())),
+
+  api.put("/api/transmission/settings", async ({ request }) => {
+    const inp = await body<{ removeFinished?: boolean }>(request);
+    if (typeof inp.removeFinished !== "boolean") return badRequest("removeFinished is required");
+    const next = prefs.set({ removeFinished: inp.removeFinished });
+    recordAudit({ action: "transmission.settings", target: "", details: next });
+    if (next.removeFinished && transmissionStatus().available) {
+      autoRemove();
+      refresh("transmission");
+    }
+    return json(next);
+  }),
+
   api.get("/api/transmission/torrents", () => transmissionDown() ?? json(payload())),
 
   api.post("/api/transmission/torrents", async ({ request }) => {
@@ -783,7 +834,10 @@ export const handlers: (RequestHandler | WebSocketHandler)[] = [
       const hash = xt ? xt[1].toLowerCase() : infoHash(inp.magnet);
       const name = u.get("dn") || hash;
       const size = Number(u.get("xl")) || Math.round((0.5 + Math.random() * 4) * GB);
-      return json(addTorrent(name, hash, size));
+      const added = addTorrent(name, hash, size);
+      // Never the raw link: tracker URLs often carry passkeys.
+      recordAudit({ action: "transmission.add", target: hash, details: { id: added.id, name: added.name, duplicate: added.duplicate } });
+      return json(added);
     }
     if (inp.torrentBase64 && !inp.magnet) {
       let b: Uint8Array;
@@ -794,7 +848,9 @@ export const handlers: (RequestHandler | WebSocketHandler)[] = [
       }
       const m = parseTorrent(b);
       if (!m) return badRequest("not a valid .torrent file: missing info name");
-      return json(addTorrent(m.name, infoHash(m.name), m.size));
+      const added = addTorrent(m.name, infoHash(m.name), m.size);
+      recordAudit({ action: "transmission.add", target: m.name, details: { id: added.id, name: added.name, duplicate: added.duplicate } });
+      return json(added);
     }
     return badRequest("provide exactly one of magnet or torrentBase64");
   }),
@@ -838,6 +894,7 @@ export const handlers: (RequestHandler | WebSocketHandler)[] = [
       if (del === "true" || del === "1") s.used -= t.done;
     });
     rates.delete(t.id);
+    recordAudit({ action: "transmission.remove", target: String(params.id), details: { deleteData: del === "true" || del === "1" } });
     refresh("transmission");
     return json({ ok: true });
   }),

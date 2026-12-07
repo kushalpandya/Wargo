@@ -29,7 +29,8 @@ echo "==> Adding the demo sources"
 rm -rf "$WEB/src/demo"
 cp -R "$DEMO/src" "$WEB/src/demo"
 cp "$DEMO/vite.demo.config.ts" "$WEB/vite.demo.config.ts"
-sed -i 's#src="/src/main.tsx"#src="/src/demo/entry.ts"#' "$WEB/index.html"
+sed -i.bak 's#src="/src/main.tsx"#src="/src/demo/entry.ts"#' "$WEB/index.html"
+rm -f "$WEB/index.html.bak"
 grep -q 'src="/src/demo/entry.ts"' "$WEB/index.html" || { echo "index.html entry not found" >&2; exit 1; }
 (cd "$WEB" && npx msw init public --no-save)
 
@@ -44,6 +45,7 @@ echo "==> Building for $BASE"
 cp "$OUT/index.html" "$OUT/404.html"
 # The app manifest assumes it lives at /: point its start page and every
 # icon at the demo's base path.
-sed -i "s#\"start_url\": \"/\"#\"start_url\": \"$BASE\"#; s#\"src\": \"/#\"src\": \"${BASE}#g" "$OUT/manifest.webmanifest"
+sed -i.bak "s#\"start_url\": \"/\"#\"start_url\": \"$BASE\"#; s#\"src\": \"/#\"src\": \"${BASE}#g" "$OUT/manifest.webmanifest"
+rm -f "$OUT/manifest.webmanifest.bak"
 touch "$OUT/.nojekyll"
 echo "==> Demo site in $OUT"

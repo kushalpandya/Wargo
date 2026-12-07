@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Notifications (the bell): Active is built from the demo's own torrents and
 // Plex sessions as they are right now; Recent starts with a few made-up
-// problems and finds. Clearing and the per-category settings are kept in this
-// browser. Push needs a real server, so the demo says it isn't available.
+// problems and finds, plus the agent requests waiting for approval (mcp.ts).
+// Clearing and the per-category settings are kept in this browser. Push
+// needs a real server, so the demo says it isn't available.
 import type { RequestHandler } from "msw";
 import type { Active, Category, Item, Mode, Snapshot } from "@/features/notifications/api";
 import { api, body, json, notInDemo } from "../core/http";
@@ -12,6 +13,7 @@ import { HOUR, MIN } from "../core/rand";
 import { CONTAINERS } from "./host";
 import { currentTorrents } from "./torrents";
 import { currentSessions } from "./plex";
+import { approvalItems } from "./mcp";
 
 const DEFAULTS: Record<Category, Mode> = {
   "download.started": "push",
@@ -22,6 +24,7 @@ const DEFAULTS: Record<Category, Mode> = {
   "updates.found": "push",
   "download.error": "push",
   "disk.full": "push",
+  "agent.approval": "push",
 };
 
 interface State {
@@ -33,6 +36,9 @@ interface State {
 }
 
 const state = persisted<State>("notifications", () => ({ cleared: {}, settings: { ...DEFAULTS }, epoch: Date.now() }));
+
+/** Settings saved before a category existed get its default. */
+const settings = (): Record<Category, Mode> => ({ ...DEFAULTS, ...state.get().settings });
 
 const iso = (ms: number) => new Date(ms).toISOString();
 
@@ -80,10 +86,13 @@ function eta(s: number) {
   return `${Math.floor(s / 3600)}h ${Math.round((s % 3600) / 60)}m left`;
 }
 
+/** Every item Recent can show: the seeded ones and the agents' requests. */
+const allItems = (): Item[] => [...seeded(), ...approvalItems()];
+
 function active(): Active[] {
-  const { settings } = state.get();
+  const s = settings();
   const rows: Active[] = [];
-  if (settings["download.started"] !== "off") {
+  if (s["download.started"] !== "off") {
     for (const t of currentTorrents()) {
       if (t.status !== "downloading" || t.error === 2 || t.error === 3) continue;
       const parts = [pct(t.percentDone)];
@@ -100,7 +109,7 @@ function active(): Active[] {
       });
     }
   }
-  if (settings["stream.started"] !== "off") {
+  if (s["stream.started"] !== "off") {
     currentSessions().forEach((p, i) => {
       const what = p.type === "episode" ? `${p.grandparentTitle} S${p.parentIndex} E${p.index}` : `${p.title} (${p.year})`;
       rows.push({
@@ -119,10 +128,11 @@ function active(): Active[] {
 
 function snapshot(): Snapshot {
   const s = state.get();
-  const recent = seeded()
-    .filter((i) => !s.cleared[i.id] && s.settings[i.category] !== "off")
+  const modes = settings();
+  const recent = allItems()
+    .filter((i) => !s.cleared[i.id] && modes[i.category] !== "off")
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  return { active: active(), recent, badge: recent.length, settings: s.settings };
+  return { active: active(), recent, badge: recent.length, settings: modes };
 }
 
 topic("notifications", { snapshot, tick: snapshot, every: 3000 });
@@ -133,7 +143,7 @@ export const handlers: RequestHandler[] = [
     const b = await body<{ id?: string; all?: boolean }>(request);
     const now = Date.now();
     state.update((s) => {
-      for (const i of seeded()) if (b.all || i.id === b.id) s.cleared[i.id] = now;
+      for (const i of allItems()) if (b.all || i.id === b.id) s.cleared[i.id] = now;
     });
     refresh("notifications");
     return json(snapshot());
@@ -141,6 +151,7 @@ export const handlers: RequestHandler[] = [
   api.put("/api/notifications/settings", async ({ request }) => {
     const next = await body<Partial<Record<Category, Mode>>>(request);
     state.update((s) => {
+      s.settings = settings();
       for (const k of Object.keys(DEFAULTS) as Category[]) {
         const m = next[k];
         if (m === "off" || m === "app" || m === "push") s.settings[k] = m;

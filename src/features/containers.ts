@@ -13,6 +13,7 @@ import { DAY, GB, HOUR, MB, MIN, pick, seeded, Walk } from "../core/rand";
 import { CONTAINERS, HOST, HOME, type DemoContainer } from "./host";
 import { iconResponse } from "./icons";
 import { recordAudit } from "./settings";
+import { updateIntervalMs } from "./checks";
 
 // ---------- small helpers ----------
 
@@ -781,12 +782,12 @@ const store = persisted<State>("containers", initial, 1);
 let checking: Promise<void> | null = null;
 const updating = new Set<string>();
 
-const INTERVAL = 6 * HOUR;
 const START_PERIOD = 25_000;
 const PROBE_DELAY = 40_000;
 
 const PROJECT_ORDER = ["media", "immich", "nextcloud", "home", "network", "tools"];
-const fullId = (name: string) => hex("container:" + name);
+/** The made-up 64-hex id of a container (also used by mcp.ts). */
+export const fullId = (name: string) => hex("container:" + name);
 const profile = (name: string): Profile => PROFILES[name] ?? PROFILES.sonarr;
 const def = (name: string) => CONTAINERS.find((c) => c.name === name);
 
@@ -794,7 +795,8 @@ const def = (name: string) => CONTAINERS.find((c) => c.name === name);
 function lastCheck(st: State): number {
   const now = Date.now();
   let t = st.checkedAt;
-  if (now - t > INTERVAL) t = now - ((now - t) % INTERVAL);
+  const every = updateIntervalMs();
+  if (every && now - t > every) t = now - ((now - t) % every);
   return t;
 }
 
@@ -919,7 +921,8 @@ function updatesStatus(): UpdatesStatus {
     }
     results[short(fullId(c.name))] = r;
   }
-  return { checkedAt, checking: !!checking, nextCheckAt: checkedAt + INTERVAL, intervalMs: INTERVAL, results };
+  const every = updateIntervalMs();
+  return { checkedAt, checking: !!checking, ...(every ? { nextCheckAt: checkedAt + every } : {}), intervalMs: every, results };
 }
 
 // ---------- details ----------
@@ -1325,7 +1328,7 @@ export const handlers: (RequestHandler | WebSocketHandler)[] = [
       if (strategy === "auto") strategy = p.rootCompose ? "recreate" : "compose";
       if (strategy === "compose" && p.rootCompose) {
         elevated = true;
-        const need = requireApproval(request, "containers.update", `docker compose pull && up -d (project ${proj})`);
+        const need = requireApproval(request, "containers.update", `docker compose pull && up -d ${p.service} (project ${proj})`);
         if (need) return need;
       }
       const id = fullId(c.name);
@@ -1333,6 +1336,7 @@ export const handlers: (RequestHandler | WebSocketHandler)[] = [
       updating.add(id);
       const { steps, result } = updateSteps(c, strategy as "compose" | "recreate", elevated, dir, proj);
       const name = c.name;
+      const started = Date.now();
       const job = startJob({
         kind: "containers.update",
         title: `Update ${name}`,
@@ -1348,7 +1352,7 @@ export const handlers: (RequestHandler | WebSocketHandler)[] = [
             cur.update = null;
             cur.checkError = undefined;
             cur.created = Date.now();
-            recordAudit({ action: "containers.update", target: name, details: { id, strategy, image: cur.image, job: job.id } });
+            recordAudit({ action: "containers.update", target: name, durationMs: Date.now() - started, details: { id, strategy, image: cur.image, job: job.id } });
             if (wasRunning) {
               cur.state = "running";
               cur.startedAt = Date.now();
