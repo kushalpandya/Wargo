@@ -415,34 +415,20 @@ func power(args []string) error {
 	return host.Command(nil, "systemctl", args[0]).Run()
 }
 
-// compose-update <working_dir> <project> <config_file>
-// compose-update <dir> <project> <file> [file...]: compose projects may
-// be split across several files (base + overrides); all are passed on.
+// compose-update <dir> <project> <service> <file> [file...]: pulls and
+// recreates one service of a compose project. Only that service is
+// touched: the rest of the project may use images that can't be pulled
+// (pinned to a local-only tag, or built on the host), and an update of one
+// container must never remove others, so there is no --remove-orphans.
+// Projects may be split across several files (base + overrides); all are
+// passed on, except files that no longer exist (an override used once for
+// a manual `docker compose up` stays in the container's labels).
 func composeUpdate(args []string, stdout, stderr io.Writer) error {
-	if len(args) < 3 || len(args) > 3+15 {
-		return errors.New("usage: compose-update <dir> <project> <file> [file...]")
+	steps, dir, err := composeUpdateSteps(args, host.Missing)
+	if err != nil {
+		return err
 	}
-	dir, project, files := args[0], args[1], args[2:]
-	if !filepath.IsAbs(dir) {
-		return errors.New("paths must be absolute")
-	}
-	var fileArgs []string
-	for _, f := range files {
-		if !filepath.IsAbs(f) || filepath.Clean(f) != f {
-			return errors.New("paths must be absolute")
-		}
-		fileArgs = append(fileArgs, "-f", f)
-	}
-	// The project is passed as the value of -p: it must not look like an
-	// option (or carry anything else docker would parse).
-	if !composeProjectRe.MatchString(project) {
-		return fmt.Errorf("invalid compose project name %q", project)
-	}
-	base := append([]string{"compose", "-p", project}, fileArgs...)
-	for _, step := range [][]string{
-		append(append([]string{}, base...), "pull"),
-		append(append([]string{}, base...), "up", "-d", "--remove-orphans"),
-	} {
+	for _, step := range steps {
 		// Native: plain exec in dir. Container: the host's docker CLI, as
 		// root, in the host's namespaces.
 		cmd := host.CommandOpts(nil, host.Opts{Dir: dir}, append([]string{"docker"}, step...)...)
@@ -452,6 +438,46 @@ func composeUpdate(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 	return nil
+}
+
+// composeUpdateSteps validates the compose-update arguments and returns
+// the docker commands to run and the directory to run them in. missing
+// reports files that no longer exist.
+func composeUpdateSteps(args []string, missing func(string) bool) (steps [][]string, dir string, err error) {
+	if len(args) < 4 || len(args) > 4+15 {
+		return nil, "", errors.New("usage: compose-update <dir> <project> <service> <file> [file...]")
+	}
+	dir, project, service, files := args[0], args[1], args[2], args[3:]
+	if !filepath.IsAbs(dir) {
+		return nil, "", errors.New("paths must be absolute")
+	}
+	for _, f := range files {
+		if !filepath.IsAbs(f) || filepath.Clean(f) != f {
+			return nil, "", errors.New("paths must be absolute")
+		}
+	}
+	// The project is passed as the value of -p and the service as an
+	// argument: neither may look like an option (or carry anything else
+	// docker would parse).
+	if !composeProjectRe.MatchString(project) {
+		return nil, "", fmt.Errorf("invalid compose project name %q", project)
+	}
+	if !composeProjectRe.MatchString(service) {
+		return nil, "", fmt.Errorf("invalid compose service name %q", service)
+	}
+	base := []string{"compose", "-p", project}
+	for _, f := range files {
+		if !missing(f) {
+			base = append(base, "-f", f)
+		}
+	}
+	if len(base) == 3 {
+		return nil, "", fmt.Errorf("none of the compose files exist any more: %s", strings.Join(files, ", "))
+	}
+	return [][]string{
+		append(append([]string{}, base...), "pull", service),
+		append(append([]string{}, base...), "up", "-d", service),
+	}, dir, nil
 }
 
 var composeProjectRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)

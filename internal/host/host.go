@@ -171,6 +171,18 @@ func resolveIn(r, p string) (string, error) {
 
 func splitPath(p string) []string { return strings.Split(p, "/") }
 
+// Missing reports whether the absolute host path p is known not to exist.
+// Any other failure (no permission to look, for one) is not proof that it
+// is gone, so it reports false.
+func Missing(p string) bool {
+	rp, err := Resolve(p)
+	if err != nil {
+		return false
+	}
+	_, err = os.Stat(rp)
+	return errors.Is(err, fs.ErrNotExist)
+}
+
 // ReadFile reads an absolute host path (symlinks resolved inside the host
 // root in container mode).
 func ReadFile(p string) ([]byte, error) {

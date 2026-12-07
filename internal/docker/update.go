@@ -172,6 +172,44 @@ func composeLabelsTrusted(labels, imageLabels map[string]string, project, servic
 	return true
 }
 
+// existingComposeFiles leaves out compose files that no longer exist, such
+// as a one-off override used for a manual `docker compose up`, which stays
+// listed in the container's labels. When every file is gone the list is
+// kept as it is, so the compose run reports which file it can't find.
+func existingComposeFiles(files []string) []string {
+	var out []string
+	for _, f := range files {
+		var missing bool
+		host.AsUser(func() error { missing = host.Missing(f); return nil })
+		if !missing {
+			out = append(out, f)
+		}
+	}
+	if len(out) == 0 {
+		return files
+	}
+	return out
+}
+
+func elevatedComposeDesc(project, service string) string {
+	return fmt.Sprintf("docker compose pull && up -d %s (project %s)", service, project)
+}
+
+// errHostnameNetworkMode is the Docker daemon's answer when Compose creates
+// a service that sets hostname together with network_mode: service:… or
+// container:…, which some app stores (CasaOS among them) write. The daemon
+// refuses before Compose stops the old container, so it keeps running.
+const errHostnameNetworkMode = "conflicting options: hostname and the network mode"
+
+// explainComposeErr turns a compose failure whose output shows a known
+// cause into an error that says what to do about it.
+func explainComposeErr(err error, output string) error {
+	if err == nil || !strings.Contains(output, errHostnameNetworkMode) {
+		return err
+	}
+	return fmt.Errorf("%w. The compose file sets hostname on a service that shares another container's network, which Docker refuses. Update with Recreate instead (it leaves the hostname out), or remove hostname from the compose file", err)
+}
+
 func filesReadable(files []string) bool {
 	if len(files) == 0 {
 		return false
@@ -229,6 +267,7 @@ func (s *Service) handleUpdate(w http.ResponseWriter, r *http.Request, id string
 		// (possibly as root) on a project/file named by untrusted labels.
 		project, service, dir, files = "", "", "", nil
 	}
+	files = existingComposeFiles(files)
 	readable := filesReadable(files)
 
 	strategy := req.Strategy
@@ -240,22 +279,19 @@ func (s *Service) handleUpdate(w http.ResponseWriter, r *http.Request, id string
 		}
 	}
 	if strategy == "compose" {
-		if project == "" || dir == "" || len(files) == 0 {
+		if project == "" || service == "" || dir == "" || len(files) == 0 {
 			return httpx.BadRequest("container is not part of a compose project")
 		}
 		if !s.composeAvailable() {
 			return httpx.Errorf(http.StatusConflict, "compose_unavailable", "docker compose is not installed on this host")
 		}
 		if !readable {
-			if len(files) != 1 {
-				return httpx.BadRequest("elevated compose updates support a single compose file only")
-			}
 			elevated = true
 			if s.elevate == nil {
 				return httpx.ErrForbidden
 			}
 			if r.Header.Get("X-Wargo-Elevation") == "" {
-				return s.elevate.ErrRequired("containers.update", fmt.Sprintf("docker compose pull && up -d (project %s)", project))
+				return s.elevate.ErrRequired("containers.update", elevatedComposeDesc(project, service))
 			}
 		}
 	}
@@ -306,11 +342,12 @@ func (s *Service) handleUpdate(w http.ResponseWriter, r *http.Request, id string
 		case strategy == "compose" && elevated:
 			job.Progress("Updating via docker compose (elevated)", -1, "")
 			var out []byte
-			out, err = s.elevate.Run(rr, "containers.update", fmt.Sprintf("docker compose pull && up -d (project %s)", project),
-				s.elevate.Helper(append([]string{"compose-update", dir, project}, files...)...), nil)
+			out, err = s.elevate.Run(rr, "containers.update", elevatedComposeDesc(project, service),
+				s.elevate.Helper(append([]string{"compose-update", dir, project, service}, files...)...), nil)
 			if len(out) > 0 {
 				job.Log(string(out))
 			}
+			err = explainComposeErr(err, string(out))
 			result = map[string]any{"strategy": "compose"}
 		case strategy == "compose":
 			err = s.composeUpdate(jctx, job, dir, project, service, files)
@@ -358,19 +395,25 @@ func (s *Service) composeUpdate(ctx context.Context, job *jobs.Job, dir, project
 			return err
 		}
 		done := make(chan struct{})
+		var conflict bool
 		go func() {
 			defer close(done)
 			sc := bufio.NewScanner(pr)
 			sc.Buffer(make([]byte, 64<<10), 1<<20)
 			for sc.Scan() {
 				job.Log(sc.Text())
+				conflict = conflict || strings.Contains(sc.Text(), errHostnameNetworkMode)
 			}
 		}()
 		err := cmd.Wait()
 		pw.Close()
 		<-done
 		if err != nil {
-			return fmt.Errorf("docker %s: %w", strings.Join(args[len(base):], " "), err)
+			err = fmt.Errorf("docker %s: %w", strings.Join(args[len(base):], " "), err)
+			if conflict {
+				err = explainComposeErr(err, errHostnameNetworkMode)
+			}
+			return err
 		}
 	}
 	return nil

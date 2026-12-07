@@ -86,7 +86,15 @@ func TestKillVerifiesStartTime(t *testing.T) {
 
 func TestComposeProjectValidated(t *testing.T) {
 	for _, bad := range []string{"-H=tcp://evil", "--file=/etc/x", "", "a b", "x;y"} {
-		if err := composeUpdate([]string{"/srv", bad, "/srv/compose.yaml"}, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "project") {
+		if err := composeUpdate([]string{"/srv", bad, "web", "/srv/compose.yaml"}, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "project") {
+			t.Errorf("%q: %v", bad, err)
+		}
+	}
+}
+
+func TestComposeServiceValidated(t *testing.T) {
+	for _, bad := range []string{"-H=tcp://evil", "--remove-orphans", "", "a b", "x;y", "/srv/compose.yaml"} {
+		if err := composeUpdate([]string{"/srv", "media", bad, "/srv/compose.yaml"}, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "service") {
 			t.Errorf("%q: %v", bad, err)
 		}
 	}
@@ -98,10 +106,68 @@ func TestComposeFilesValidated(t *testing.T) {
 		{"/srv/compose.yaml", "/srv/../etc/x.yaml"},
 		{"-f"},
 	} {
-		args := append([]string{"/srv", "media"}, files...)
+		args := append([]string{"/srv", "media", "web"}, files...)
 		if err := composeUpdate(args, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "absolute") {
 			t.Errorf("%v: %v", files, err)
 		}
+	}
+	if err := composeUpdate([]string{"/srv", "media", "web"}, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "usage") {
+		t.Errorf("no file: %v", err)
+	}
+}
+
+// One service is pulled and recreated, never the whole project: another
+// service may use an image that can't be pulled (a local-only tag), and
+// nothing else may be removed (no --remove-orphans).
+func TestComposeUpdateStepsScopedToService(t *testing.T) {
+	none := func(string) bool { return false }
+	steps, dir, err := composeUpdateSteps([]string{"/srv/media", "media", "transmission", "/srv/media/compose.yaml", "/srv/media/override.yaml"}, none)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dir != "/srv/media" {
+		t.Errorf("dir %q", dir)
+	}
+	base := "compose -p media -f /srv/media/compose.yaml -f /srv/media/override.yaml "
+	want := []string{base + "pull transmission", base + "up -d transmission"}
+	if len(steps) != len(want) {
+		t.Fatalf("steps %v", steps)
+	}
+	for i, st := range steps {
+		if got := strings.Join(st, " "); got != want[i] {
+			t.Errorf("step %d: %q, want %q", i, got, want[i])
+		}
+	}
+}
+
+// A file listed in the labels that is gone (a one-off override) is left
+// out; if every file is gone there is nothing to run.
+func TestComposeUpdateStepsSkipMissingFiles(t *testing.T) {
+	gone := func(f string) bool { return f == "/srv/media/once.yaml" }
+	steps, _, err := composeUpdateSteps([]string{"/srv/media", "media", "web", "/srv/media/compose.yaml", "/srv/media/once.yaml"}, gone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(steps[0], " "); got != "compose -p media -f /srv/media/compose.yaml pull web" {
+		t.Errorf("pull: %q", got)
+	}
+	all := func(string) bool { return true }
+	if _, _, err := composeUpdateSteps([]string{"/srv/media", "media", "web", "/srv/media/once.yaml"}, all); err == nil || !strings.Contains(err.Error(), "exist") {
+		t.Errorf("all missing: %v", err)
+	}
+}
+
+func TestHostMissing(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "compose.yaml")
+	if err := os.WriteFile(f, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if host.Missing(f) {
+		t.Error("existing file reported missing")
+	}
+	if !host.Missing(filepath.Join(dir, "gone.yaml")) {
+		t.Error("missing file not reported")
 	}
 }
 
