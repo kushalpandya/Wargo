@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/kushalpandya/wargo/internal/events"
 )
 
@@ -27,8 +29,12 @@ func TestStorageDarwin(t *testing.T) {
 	if len(st.Drives) == 0 || st.Drives[0].Used == 0 {
 		t.Fatalf("%+v", st.Drives)
 	}
-	// The internal SSD reports SMART and TRIM.
-	if h := st.Drives[0].Health; h == nil || h.Status == HealthUnknown || st.Drives[0].Trim == "" {
+	// The internal SSD reports SMART and TRIM. A virtual machine's disk
+	// (CI's macOS runners) reports neither, so there only an answer is
+	// required.
+	if h := st.Drives[0].Health; h == nil {
+		t.Fatal("no health")
+	} else if vm, _ := unix.SysctlUint32("kern.hv_vmm_present"); vm == 0 && (h.Status == HealthUnknown || st.Drives[0].Trim == "") {
 		t.Fatalf("health %+v trim %q", h, st.Drives[0].Trim)
 	}
 	// The root filesystem shows under the drive's APFS partition.
