@@ -14,7 +14,7 @@ import { handlers as torrents } from "./torrents";
 import { handlers as integrations } from "./integrations";
 import { handlers as launcher } from "./launcher";
 import { handlers as settings } from "./settings";
-import { handlers as plex } from "./plex";
+import { handlers as media } from "./media";
 import { handlers as weather } from "./weather";
 import { handlers as notifications } from "./notifications";
 import { handlers as mcp } from "./mcp";
@@ -33,7 +33,7 @@ export const extraHandlers: (RequestHandler | WebSocketHandler)[] = [
   ...launcher,
   ...settings,
   ...weather,
-  ...plex,
+  ...media,
   ...notifications,
   ...mcp,
 ];

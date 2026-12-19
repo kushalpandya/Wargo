@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Notifications (the bell): Active is built from the demo's own torrents and
-// Plex sessions as they are right now; Recent starts with a few made-up
+// media servers' sessions as they are right now; Recent starts with a few made-up
 // problems and finds, plus the agent requests waiting for approval (mcp.ts).
 // Clearing and the per-category settings are kept in this browser. Push
 // needs a real server, so the demo says it isn't available.
@@ -12,7 +12,7 @@ import { persisted } from "../core/store";
 import { HOUR, MIN } from "../core/rand";
 import { CONTAINERS } from "./host";
 import { currentTorrents } from "./torrents";
-import { currentSessions } from "./plex";
+import { currentSessions } from "./media";
 import { approvalItems } from "./mcp";
 
 const DEFAULTS: Record<Category, Mode> = {
@@ -110,18 +110,20 @@ function active(): Active[] {
     }
   }
   if (s["stream.started"] !== "off") {
-    currentSessions().forEach((p, i) => {
+    const cap = (w: string) => w[0].toUpperCase() + w.slice(1);
+    for (const p of currentSessions()) {
       const what = p.type === "episode" ? `${p.grandparentTitle} S${p.parentIndex} E${p.index}` : `${p.title} (${p.year})`;
       rows.push({
-        id: `st:${i}`,
+        id: `st:${p.sessionKey}`,
         category: "stream.started",
         title: `${p.user} is watching ${what}`,
-        detail: [p.player, p.state[0].toUpperCase() + p.state.slice(1)].join(" · "),
+        // "Plex · Living Room TV · Playing": the server, the player and the state.
+        detail: [cap(p.provider), p.player, cap(p.state)].filter(Boolean).join(" · "),
         progress: p.duration ? p.viewOffset / p.duration : 0,
         startedAt: iso(Date.now() - p.viewOffset),
         link: "/",
       });
-    });
+    }
   }
   return rows;
 }

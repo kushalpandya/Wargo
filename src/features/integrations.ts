@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Settings → Integrations: the Prowlarr, Transmission and Plex connections.
+// Settings → Integrations: the Prowlarr, Transmission, Plex and Jellyfin
+// connections.
 // Secrets are never stored or returned, only "a key is saved" flags. Each
 // can be switched off from its card header, which keeps the address and
 // secret but makes Wargo act as if it were not set up.
@@ -7,7 +8,7 @@ import { delay, type RequestHandler, type WebSocketHandler } from "msw";
 import type {
   Discovery,
   IntegrationsStatus,
-  PlexStatus,
+  MediaServerStatus,
   ProwlarrStatus,
   TestResult,
   TransmissionClientHint,
@@ -17,17 +18,25 @@ import { api, badRequest, body, fail, json, notFound } from "../core/http";
 import { refresh } from "../core/bus";
 import { persisted } from "../core/store";
 import { CONTAINERS, HOME } from "./host";
-import { setPlexConnected } from "./plex";
+import { setMediaServers, type Provider } from "./media";
 import { recordAudit } from "./settings";
 
 export const PROWLARR_VERSION = "1.28.2.4885";
 export const TRANSMISSION_VERSION = "4.0.6 (38c164933e)";
 export const PLEX_VERSION = "1.41.3.9314-a0bfb8370";
+export const JELLYFIN_VERSION = "10.10.3";
 
 interface Saved {
   prowlarr: { url: string; hasKey: boolean; disabled?: boolean };
   transmission: { url: string; username: string; hasPassword: boolean; disabled?: boolean };
-  plex?: { url: string; hasToken: boolean; disabled?: boolean };
+  plex?: MediaSaved;
+  jellyfin?: MediaSaved;
+}
+
+interface MediaSaved {
+  url: string;
+  hasToken: boolean;
+  disabled?: boolean;
 }
 
 const saved = persisted<Saved>("integrations", () => ({
@@ -51,7 +60,7 @@ const container = (name: string) => CONTAINERS.find((c) => c.name === name);
 const LOCAL_HOSTS = new Set(["127.0.0.1", "localhost", "homelab", "homelab.local", "192.168.1.20", "100.84.12.31", "[::1]"]);
 
 /** Whether a URL points at a running container of that name on its port. */
-function reaches(raw: string, name: "prowlarr" | "transmission" | "plex"): string | null {
+function reaches(raw: string, name: "prowlarr" | "transmission" | Provider): string | null {
   const c = container(name);
   let u: URL;
   try {
@@ -111,19 +120,38 @@ export function transmissionStatus(): TransmissionStatus {
   return { ...out, available: true, version: TRANSMISSION_VERSION };
 }
 
-const plexSaved = () => saved.get().plex ?? { url: "http://127.0.0.1:32400", hasToken: true };
+/** Plex starts out connected; Jellyfin starts out not set up. */
+const MEDIA_DEFAULTS: Record<Provider, MediaSaved> = {
+  plex: { url: "http://127.0.0.1:32400", hasToken: true },
+  jellyfin: { url: "", hasToken: false },
+};
+const MEDIA: Record<Provider, { name: string; secret: string; secretRe: RegExp; version: string; example: string }> = {
+  plex: { name: "Plex", secret: "token", secretRe: /^[A-Za-z0-9_-]{16,64}$/, version: PLEX_VERSION, example: "http://127.0.0.1:32400" },
+  jellyfin: { name: "Jellyfin", secret: "API key", secretRe: /^[A-Za-z0-9]{16,128}$/, version: JELLYFIN_VERSION, example: "http://127.0.0.1:8096" },
+};
+const isMedia = (name: string): name is Provider => name === "plex" || name === "jellyfin";
+const mediaSaved = (p: Provider): MediaSaved => saved.get()[p] ?? MEDIA_DEFAULTS[p];
 
-export function plexStatus(): PlexStatus {
-  const p = plexSaved();
-  const out: PlexStatus = { url: p.url, enabled: !p.disabled, hasToken: p.hasToken, configured: !!p.url && p.hasToken, available: false };
+export function mediaStatus(p: Provider): MediaServerStatus {
+  const m = mediaSaved(p);
+  const out: MediaServerStatus = { url: m.url, enabled: !m.disabled, hasToken: m.hasToken, configured: !!m.url && m.hasToken, available: false };
   if (!out.configured || !out.enabled) return out;
-  const err = reaches(p.url, "plex");
+  const err = reaches(m.url, p);
   if (err) return { ...out, error: err };
-  return { ...out, available: true, version: PLEX_VERSION };
+  return { ...out, available: true, version: MEDIA[p].version };
 }
-setPlexConnected(() => plexStatus().available);
+export const plexStatus = () => mediaStatus("plex");
+export const jellyfinStatus = () => mediaStatus("jellyfin");
 
-const status = (): IntegrationsStatus => ({ prowlarr: prowlarrStatus(), transmission: transmissionStatus(), plex: plexStatus() });
+setMediaServers(() => {
+  const one = (p: Provider) => {
+    const s = mediaStatus(p);
+    return { configured: s.configured && s.enabled, available: s.available, url: s.url, error: s.error };
+  };
+  return { plex: one("plex"), jellyfin: one("jellyfin") };
+});
+
+const status = (): IntegrationsStatus => ({ prowlarr: prowlarrStatus(), transmission: transmissionStatus(), plex: plexStatus(), jellyfin: jellyfinStatus() });
 
 const PLEX_PREFS = `${HOME}/stacks/media/plex/config/Library/Application Support/Plex Media Server/Preferences.xml`;
 /** A Plex Media Server package left installed from before the container (its service is stopped). */
@@ -135,11 +163,14 @@ function discovery(): Discovery {
   const pw = container("prowlarr");
   const tr = container("transmission");
   const px = container("plex");
-  const d: Discovery = { docker: { available: true }, prowlarr: [], transmission: [], plex: [] };
+  const jf = container("jellyfin");
+  const d: Discovery = { docker: { available: true }, prowlarr: [], transmission: [], plex: [], jellyfin: [] };
   // Plex runs on the host network: no published ports, so 127.0.0.1.
   if (px) d.plex.push({ source: "container", container: px.name, image: px.image, state: px.state, url: `http://127.0.0.1:${px.port}`, configPath: PLEX_PREFS, configReadable: true });
   // Found by its config file, owned by the plex user, so Wargo can't read it.
   d.plex.push({ source: "native", container: "Native install", image: "", state: "", note: "Installed, but not answering on its default port", configPath: NATIVE_PLEX_PREFS, configReadable: false });
+  // Jellyfin publishes 8096; there is no secret to import.
+  if (jf) d.jellyfin.push({ source: "container", container: jf.name, image: jf.image, state: jf.state, url: `http://127.0.0.1:${jf.port}` });
   if (pw)
     d.prowlarr.push({
       source: "container",
@@ -166,7 +197,7 @@ interface ProwlarrInput {
   url?: string;
   apiKey?: string | null;
 }
-interface PlexInput {
+interface MediaInput {
   url?: string;
   token?: string | null;
 }
@@ -203,43 +234,50 @@ export const handlers: (RequestHandler | WebSocketHandler)[] = [
     return json(transmissionStatus());
   }),
 
-  api.put("/api/integrations/plex", async ({ request }) => {
-    const inp = await body<PlexInput>(request);
-    const u = normalizeURL(inp.url ?? "", "");
-    if (u === null) return badRequest("URL must be an http(s) address like http://127.0.0.1:32400");
-    saved.update((s) => {
-      s.plex = u ? { url: u, hasToken: plexSaved().hasToken || !!inp.token?.trim(), disabled: plexSaved().disabled } : { url: "", hasToken: false };
-    });
-    return json(plexStatus());
-  }),
+  ...(["plex", "jellyfin"] as const).map((p) =>
+    api.put(`/api/integrations/${p}`, async ({ request }) => {
+      const inp = await body<MediaInput>(request);
+      const u = normalizeURL(inp.url ?? "", "");
+      if (u === null) return badRequest(`URL must be an http(s) address like ${MEDIA[p].example}`);
+      const tok = inp.token?.trim() ?? "";
+      if (tok && !MEDIA[p].secretRe.test(tok)) return badRequest(`That does not look like a ${MEDIA[p].name} ${MEDIA[p].secret}`);
+      const cur = mediaSaved(p);
+      saved.update((s) => {
+        // A new address forgets the saved secret, as Wargo does.
+        s[p] = u ? { url: u, hasToken: !!tok || (cur.hasToken && cur.url === u), disabled: cur.url ? cur.disabled : false } : { url: "", hasToken: false };
+      });
+      recordAudit({ action: `integrations.${p}.update`, target: u ?? "", details: { tokenChanged: !!tok } });
+      return json(mediaStatus(p));
+    }),
+  ),
 
   api.post("/api/integrations/plex/import-token", async ({ request }) => {
     const inp = await body<{ configPath?: string; url?: string }>(request);
     if (inp.configPath !== PLEX_PREFS) return fail(403, "not_detected", "That path is not the Preferences.xml of a detected Plex container");
-    const u = normalizeURL(inp.url?.trim() || plexSaved().url || "http://127.0.0.1:32400", "");
+    const u = normalizeURL(inp.url?.trim() || mediaSaved("plex").url || "http://127.0.0.1:32400", "");
     if (u === null) return badURL();
     saved.update((s) => {
-      s.plex = { url: u, hasToken: true, disabled: plexSaved().disabled };
+      s.plex = { url: u, hasToken: true, disabled: mediaSaved("plex").disabled };
     });
     return json(plexStatus());
   }),
 
   api.put("/api/integrations/:name/enabled", async ({ request, params }) => {
     const name = String(params.name);
-    const labels: Record<string, string> = { prowlarr: "Prowlarr", transmission: "Transmission", plex: "Plex" };
+    const labels: Record<string, string> = { prowlarr: "Prowlarr", transmission: "Transmission", plex: "Plex", jellyfin: "Jellyfin" };
     if (!labels[name]) return notFound();
     const inp = await body<{ enabled?: boolean }>(request);
     if (typeof inp.enabled !== "boolean") return badRequest("enabled is required");
     const on = inp.enabled;
-    const statusOf = () => (name === "prowlarr" ? prowlarrStatus() : name === "transmission" ? transmissionStatus() : plexStatus());
-    const cur = name === "plex" ? plexSaved() : saved.get()[name as "prowlarr" | "transmission"];
+    const statusOf = () => (name === "prowlarr" ? prowlarrStatus() : name === "transmission" ? transmissionStatus() : mediaStatus(name as Provider));
+    const cur = isMedia(name) ? mediaSaved(name) : saved.get()[name as "prowlarr" | "transmission"];
     if (!cur.url) {
       if (!on) return fail(409, "not_configured", `${labels[name]} is not set up`);
       return json(statusOf());
     }
     if (!cur.disabled === on) return json(statusOf());
     saved.update((s) => {
-      if (name === "plex") s.plex = { ...plexSaved(), disabled: !on };
+      if (isMedia(name)) s[name] = { ...mediaSaved(name), disabled: !on };
       else s[name as "prowlarr" | "transmission"].disabled = !on;
     });
     recordAudit({ action: `integrations.${name}.${on ? "enable" : "disable"}`, target: cur.url });
@@ -270,13 +308,18 @@ export const handlers: (RequestHandler | WebSocketHandler)[] = [
       const res: TestResult = err ? { ok: false, error: err, url: u } : { ok: true, version: TRANSMISSION_VERSION, url: u };
       return json(res);
     }
-    if (params.name === "plex") {
-      const inp = await body<PlexInput>(request);
-      const u = inp.url ? normalizeURL(inp.url, "") : plexSaved().url;
+    const name = String(params.name);
+    if (isMedia(name)) {
+      const inp = await body<MediaInput>(request);
+      const cur = mediaSaved(name);
+      const u = inp.url ? normalizeURL(inp.url, "") : cur.url;
       if (u === null) return badURL();
-      if (!u || !(inp.token || plexSaved().hasToken)) return badRequest("URL and token are required");
-      const err = reaches(u, "plex");
-      const res: TestResult = err ? { ok: false, error: err, url: u } : { ok: true, version: PLEX_VERSION, url: u };
+      const tok = inp.token?.trim() ?? "";
+      if (!tok && cur.hasToken && u !== cur.url) return badRequest(`Enter the ${MEDIA[name].secret} to test a different address`);
+      if (!u || !(tok || cur.hasToken)) return badRequest(`URL and ${MEDIA[name].secret} are required`);
+      if (tok && !MEDIA[name].secretRe.test(tok)) return badRequest(`That does not look like a ${MEDIA[name].name} ${MEDIA[name].secret}`);
+      const err = reaches(u, name);
+      const res: TestResult = err ? { ok: false, error: err, url: u } : { ok: true, version: MEDIA[name].version, url: u };
       return json(res);
     }
     return notFound();

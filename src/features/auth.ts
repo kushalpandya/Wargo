@@ -3,11 +3,12 @@
 // sessions list, and the capabilities the UI uses to show features.
 import { http } from "msw";
 import type { AuthState, Capabilities, Me } from "@/app/session";
+import type { MediaServerStatus } from "@/features/torrents/api";
 import { api, body, fail, json, notInDemo } from "../core/http";
 import { persisted } from "../core/store";
 import { DAY, HOUR, MIN } from "../core/rand";
 import { DEMO_USER, HOST } from "./host";
-import { plexStatus, prowlarrStatus, transmissionStatus } from "./integrations";
+import { jellyfinStatus, plexStatus, prowlarrStatus, transmissionStatus } from "./integrations";
 import { updateIntervalMs } from "./checks";
 import { mcpEnabled } from "./mcp";
 import { removeFinished } from "./torrents";
@@ -39,6 +40,17 @@ const recoveryCodes = () =>
 
 /** Sessions signed out from Settings → Security (until the page reloads). */
 const revoked = new Set<string>();
+
+/** A media server's capability: switched off counts as not set up. */
+const mediaCap = ({ available, configured, enabled, version, error }: MediaServerStatus) => ({ available, configured: configured && enabled, version, error });
+
+/** Both media servers combined, like Wargo's: available when any configured one answers. */
+function mediaCaps() {
+  const all = { plex: mediaCap(plexStatus()), jellyfin: mediaCap(jellyfinStatus()) };
+  const configured = (["plex", "jellyfin"] as const).filter((p) => all[p].configured);
+  const providers = configured.filter((p) => all[p].available);
+  return { available: providers.length > 0, providers: [...providers], configured: [...configured] };
+}
 export const authHandlers = [
   api.get("/api/auth/state", () =>
     json<AuthState & { container: boolean }>({
@@ -162,10 +174,12 @@ export const authHandlers = [
       container: false,
       docker: { available: true, version: "27.3.1", apiVersion: "1.47", compose: true, updateCheckIntervalMs: updateIntervalMs(), icons: true },
       // Follows Settings -> Integrations: switched off counts as not set up,
-      // which hides the Torrents parts and the Plex card.
+      // which hides the Torrents parts and the media section on Home.
       prowlarr: (({ available, configured, enabled, hasTransmissionClient, version, error }) => ({ available, configured: configured && enabled, hasTransmissionClient: available && hasTransmissionClient, version, error }))(prowlarrStatus()),
       transmission: (({ available, configured, enabled, version, error }) => ({ available, configured: configured && enabled, version, error, removeFinished: removeFinished() }))(transmissionStatus()),
-      plex: (({ available, configured, enabled, version, error }) => ({ available, configured: configured && enabled, version, error }))(plexStatus()),
+      plex: mediaCap(plexStatus()),
+      jellyfin: mediaCap(jellyfinStatus()),
+      media: mediaCaps(),
       mcp: { enabled: mcpEnabled() },
       pkg: { backend: "apt", available: true, distro: "debian" },
       files: {

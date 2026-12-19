@@ -84,9 +84,10 @@ const ROUTES: Record<string, string> = {
   "mcp.approval.approved": "POST /api/mcp/approvals/{id}/approve",
   "mcp.approval.denied": "POST /api/mcp/approvals/{id}/deny",
 };
-for (const n of ["prowlarr", "transmission", "plex"]) {
+for (const n of ["prowlarr", "transmission", "plex", "jellyfin"]) {
   ROUTES[`integrations.${n}.enable`] = ROUTES[`integrations.${n}.disable`] = "PUT /api/integrations/{name}/enabled";
 }
+for (const n of ["plex", "jellyfin"]) ROUTES[`integrations.${n}.update`] = `PUT /api/integrations/${n}`;
 
 /** An entry being made up: `key` names it so others can point at it with `refKey`. */
 type Draft = Omit<AuditEntry, "id" | "ts" | "source"> & { t: number; source?: AuditSource; key?: string; refKey?: string };

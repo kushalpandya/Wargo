@@ -31,6 +31,7 @@ API changes, the build fails and shows what to update here.
 | `src/core/` | Helpers: responses, saved state, the events socket, jobs, approvals |
 | `src/features/` | One file per area of the app (system, containers, files…) |
 | `src/features/host.ts` | The made-up server all pages describe |
+| `src/features/media.ts` | The media API: made-up Plex and Jellyfin servers and their posters |
 | `src/icons/` | App icons from [dashboard-icons](https://github.com/homarr-labs/dashboard-icons) (Apache-2.0, see `src/icons/LICENSE`) |
 | `build.sh` | Builds the site from a Wargo checkout |
 | `dev.sh` | Runs the demo locally with live reload |
