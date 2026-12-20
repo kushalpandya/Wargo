@@ -37,6 +37,7 @@ services:
     environment:
       WARGO_HOST_ROOT: /host
       WARGO_USER: ${WARGO_USER:-}
+      WARGO_LISTEN: ${WARGO_LISTEN:-0.0.0.0:2207}   # change the port here, not with "ports:"
 volumes:
   wargo-data:
 ```
@@ -88,12 +89,40 @@ too, and environment variables win over the file.
 passkeys, two-factor codes and sessions, so you can sign in again with your
 password.
 
+### Changing the port
+
+Wargo uses the host's network directly, so a `ports:` mapping in the compose
+file has no effect. The port is part of `WARGO_LISTEN`, which defaults to
+`0.0.0.0:2207`. To use another port, change the port number in that line of
+the compose file, or set `WARGO_LISTEN` in a `.env` file next to it, then run
+`docker compose up -d`. The health check follows the new port. A compose file
+you downloaded before this line was added works the same way: add
+`WARGO_LISTEN` under `environment:`.
+
+**Why not `ports:`?** A `ports:` mapping needs the container to have its own
+network (Docker's default bridge network). There, Wargo would sit on a private
+virtual network and get several things wrong:
+
+- System Monitor would show the container's virtual network, not your
+  server's Ethernet or Wi-Fi.
+- `127.0.0.1` would mean the container, not your server, so apps that listen
+  only on localhost (a native Plex, Jellyfin or Transmission, for example)
+  would look offline, and Detect wouldn't find them.
+- A proxy or tunnel running on the server would reach Wargo from Docker's
+  internal address instead of `127.0.0.1`, which breaks the default trusted
+  proxy, puts everyone local behind one sign-in throttle, and stops "keep me
+  signed in" working from the server itself.
+
+It wouldn't make Wargo safer either: the container already has the server's
+processes and files. To keep Wargo off your network, use
+`WARGO_LISTEN=127.0.0.1:2207` instead of a loopback-only `ports:` entry.
+
 ## Why each run option is needed
 
 | Option | Why Wargo needs it |
 |---|---|
 | `privileged: true` | To run commands on the server itself and to act as your account when it touches files. |
-| `network_mode: host` | To show network stats and to listen on the server's own address. |
+| `network_mode: host` | To show the server's real network, reach apps that listen only on localhost, and see visitors' real addresses. This is also why the port is set with `WARGO_LISTEN`, not `ports:` (see [Changing the port](#changing-the-port)). |
 | `pid: host` | To see the server's processes and stop or signal them. |
 | `uts: host` | To show the server's real hostname. |
 | `/:/host` | To reach your files, the server's accounts (for sign-in), system stats, OS details and package databases. |
