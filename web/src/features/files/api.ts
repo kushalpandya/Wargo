@@ -69,6 +69,13 @@ export interface Entry {
   mime?: string;
   readable: boolean;
   writable: boolean;
+  /** A dot file or a name listed in the folder's .hidden file. */
+  hidden?: boolean;
+}
+
+/** Whether a listing entry is hidden (shown only with "Show hidden files"). */
+export function isHidden(e: Entry): boolean {
+  return e.hidden ?? e.name.startsWith(".");
 }
 
 export interface Listing {

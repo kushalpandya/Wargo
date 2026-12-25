@@ -7,7 +7,7 @@ import { Checkbox } from "@/components/ui/form";
 import { ContextMenu as CM } from "radix-ui";
 import { useColumns } from "@/lib/useColumns";
 import { fitScale, gridTemplate, type ColumnDef, type Fit } from "@/lib/columns";
-import { downloadUrl, joinPath, type Entry, type RootId } from "./api";
+import { downloadUrl, isHidden, joinPath, type Entry, type RootId } from "./api";
 import { FileIcon, kindOf } from "./kinds";
 
 export type SortKey = "name" | "size" | "mtime" | "type" | "owner" | "mode";
@@ -256,7 +256,7 @@ function Row({
           "group relative flex cursor-default select-none flex-col overflow-hidden rounded-md border bg-surface transition-colors",
           sel ? "border-accent bg-accent-soft" : "border-border hover:border-border-strong",
           focused && "ring-2 ring-focus/50",
-          (e.name.startsWith(".") || dragged) && "opacity-70",
+          (isHidden(e) || dragged) && "opacity-70",
           dropCls,
         )}
       >
@@ -286,7 +286,7 @@ function Row({
         <div role="gridcell" className="flex min-w-0 flex-1 items-center gap-3">
         <FileIcon entry={e} className="size-7" strokeWidth={1.5} />
         <div className="min-w-0 flex-1 py-2">
-          <div className={cn("truncate text-md", e.name.startsWith(".") && "text-muted")}>{e.name}</div>
+          <div className={cn("truncate text-md", isHidden(e) && "text-muted")}>{e.name}</div>
           <div className="num flex min-w-0 gap-1.5 truncate text-xs text-muted">
             {e.type === "symlink" ? linkNote : <span>{kind === "dir" ? datetime(e.mtime) : `${sizeText} · ${ago(e.mtime)}`}</span>}
           </div>
@@ -304,7 +304,7 @@ function Row({
     name: (
       <div role="gridcell" data-col="name" className="flex min-w-0 items-center gap-2.5">
         <FileIcon entry={e} className="size-[1.375rem]" strokeWidth={1.6} />
-        <span className={cn("truncate", e.name.startsWith(".") && "text-muted")} title={e.name}>
+        <span className={cn("truncate", isHidden(e) && "text-muted")} title={e.name}>
           {e.name}
         </span>
         {linkNote}

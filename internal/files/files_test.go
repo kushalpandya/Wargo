@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -206,6 +207,34 @@ func TestUnknownRoot(t *testing.T) {
 	expectErr(t, e.do("GET", "/api/files/list?root=7", nil), 404, "unknown_root")
 	if w := e.do("GET", "/api/files/list?root=Test&path=docs", nil); w.Code != 200 {
 		t.Fatal(w.Body.String())
+	}
+}
+
+func TestListHiddenFile(t *testing.T) {
+	e := newEnv(t)
+	must(t, os.WriteFile(filepath.Join(e.dir, "docs/.dot"), nil, 0o644))
+	must(t, os.WriteFile(filepath.Join(e.dir, "docs/c.txt"), nil, 0o644))
+	must(t, os.WriteFile(filepath.Join(e.dir, "docs/.hidden"), []byte("sub\r\na.txt\n\nmissing\n../c.txt\n"), 0o644))
+	names := func(url string) map[string]bool {
+		t.Helper()
+		w := e.do("GET", url, nil)
+		if w.Code != 200 {
+			t.Fatal(w.Body.String())
+		}
+		got := map[string]bool{}
+		for _, en := range decodeJSON[struct{ Entries []Entry }](t, w).Entries {
+			got[en.Name] = en.Hidden
+		}
+		return got
+	}
+	for url, want := range map[string]map[string]bool{
+		"/api/files/list?path=docs":            {"c.txt": false},
+		"/api/files/list?path=docs&dirsOnly=1": {},
+		"/api/files/list?path=docs&hidden=1":   {".dot": true, ".hidden": true, "a.txt": true, "sub": true, "c.txt": false},
+	} {
+		if got := names(url); !maps.Equal(got, want) {
+			t.Errorf("%s: got %v, want %v", url, got, want)
+		}
 	}
 }
 

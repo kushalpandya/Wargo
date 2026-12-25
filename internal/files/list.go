@@ -43,6 +43,8 @@ type Entry struct {
 	MIME       string `json:"mime,omitempty"`
 	Readable   bool   `json:"readable"`
 	Writable   bool   `json:"writable"`
+	// Hidden marks dot files and names in the folder's .hidden (listings only).
+	Hidden bool `json:"hidden,omitempty"`
 }
 
 func (e *Entry) isDir() bool { return e.Type == "dir" || e.TargetType == "dir" }
@@ -292,12 +294,14 @@ func (s *Service) list(root *os.Root, p string, hidden, dirsOnly bool) ([]Entry,
 		return nil, false, err
 	}
 	defer f.Close()
+	listed := hiddenNames(root, p)
 	out := []Entry{}
 	truncated := false
 	for !truncated {
 		batch, err := f.ReadDir(1024)
 		for _, de := range batch {
-			if !hidden && strings.HasPrefix(de.Name(), ".") {
+			concealed := strings.HasPrefix(de.Name(), ".") || listed[de.Name()]
+			if !hidden && concealed {
 				continue
 			}
 			info, ierr := de.Info()
@@ -308,6 +312,7 @@ func (s *Service) list(root *os.Root, p string, hidden, dirsOnly bool) ([]Entry,
 			if dirsOnly && !e.isDir() {
 				continue
 			}
+			e.Hidden = concealed
 			out = append(out, e)
 			if len(out) >= maxListEntries {
 				truncated = true
@@ -323,6 +328,23 @@ func (s *Service) list(root *os.Root, p string, hidden, dirsOnly bool) ([]Entry,
 	}
 	sortEntries(out)
 	return out, truncated, nil
+}
+
+const maxHiddenFile = 64 << 10
+
+// hiddenNames reads dir's .hidden file (one name per line, as GNOME Files
+// and Dolphin use it). Lines that aren't plain names never match an entry.
+// A missing, oversized or non-regular file hides nothing.
+func hiddenNames(root *os.Root, dir string) map[string]bool {
+	b, err := readRegular(root, join(dir, ".hidden"), maxHiddenFile)
+	if err != nil {
+		return nil
+	}
+	names := map[string]bool{}
+	for line := range strings.Lines(string(b)) {
+		names[strings.TrimRight(line, "\r\n")] = true
+	}
+	return names
 }
 
 // sortEntries orders folders first, then case-insensitively by name. The
