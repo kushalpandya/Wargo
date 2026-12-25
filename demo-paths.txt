@@ -104,6 +104,7 @@
 /api/transmission/torrents/:id
 /api/transmission/torrents/:id/:action
 /api/warden/containers/:name
+/api/warden/findings
 /api/warden/network
 /api/warden/network/permission
 /api/warden/settings

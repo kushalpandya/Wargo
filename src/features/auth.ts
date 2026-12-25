@@ -182,7 +182,7 @@ export const authHandlers = [
       jellyfin: mediaCap(jellyfinStatus()),
       media: mediaCaps(),
       mcp: { enabled: mcpEnabled() },
-      warden: { enabled: wardenEnabled(), areas: ["containers", "processes", "disk", "network"] },
+      warden: { enabled: wardenEnabled(), areas: ["containers", "processes", "disk", "network", "security"] },
       pkg: { backend: "apt", available: true, distro: "debian" },
       files: {
         roots: [

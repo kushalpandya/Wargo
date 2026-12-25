@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Warden (Settings → General → Warden): its settings, the network's state and
-// the one-time permission, and a cleanup waiting for approval. Its past
+// Warden (Settings → Maintenance → Warden): its settings, the network's state
+// and the one-time permission, its open findings (Home), and a cleanup waiting
+// for approval. Its past
 // activity is seeded in the audit log (settings.ts). Also serves the shared
 // approval list (/api/approvals), merging the agents' requests (mcp.ts).
 import type { RequestHandler } from "msw";
 import type { ApprovalItem, WardenApproval } from "@/features/approvals/api";
 import type { Item } from "@/features/notifications/api";
-import type { NetworkStatus, WardenSettings } from "@/features/warden/api";
+import type { CVEScanner, Finding, NetworkStatus, WardenSettings } from "@/features/warden/api";
 import { api, badRequest, body, fail, json } from "../core/http";
 import { refresh } from "../core/bus";
 import { persisted } from "../core/store";
@@ -25,7 +26,7 @@ interface State {
 
 const state = persisted<State>("warden", () => ({
   // Off on a real server until the owner turns it on; on here to show it.
-  settings: { enabled: true, containers: true, processes: true, disk: true, network: true, containersOff: [] },
+  settings: { enabled: true, containers: true, processes: true, disk: true, network: true, security: true, cve: "osv", containersOff: [] },
   granted: false,
   decided: {},
 }));
@@ -36,6 +37,89 @@ const loadedAt = Date.now();
 const requestId = "w-apt-" + loadedAt.toString(36).slice(-6);
 
 export const wardenEnabled = () => state.get().settings.enabled;
+
+/** What Warden found and left to the owner, as a server like the demo's would show. */
+function findings(): Finding[] {
+  const s = state.get().settings;
+  if (!s.enabled) return [];
+  const now = Date.now();
+  const f = (x: Omit<Finding, "since" | "seen"> & { ago: number }): Finding => {
+    const { ago, ...rest } = x;
+    return { ...rest, since: iso(now - ago), seen: iso(now - 4 * MIN) };
+  };
+  const list: Finding[] = [];
+  if (s.security && s.cve !== "off") {
+    list.push(
+      f({
+        key: "security:cve",
+        area: "security",
+        severity: "high",
+        action: "warden.security.cve",
+        target: "Container images",
+        title: "3 container images have known vulnerabilities",
+        body: "Vulnerabilities with a fix released, by image: ghcr.io/flaresolverr/flaresolverr:latest (2 critical, 31 high); jellyfin/jellyfin:10.10.3 (9 high, update waiting); qmcgaw/gluetun:latest (1 high).",
+        fix: "Update the containers with an update waiting (Updates › Containers). For the others, the image's maintainer has not rebuilt it with the fixes yet: check its project for a newer tag.",
+        link: "/updates/containers",
+        ago: 2 * DAY,
+      }),
+    );
+  }
+  if (s.security) {
+    list.push(
+      f({
+        key: "security:ssh-passwords",
+        area: "security",
+        severity: "medium",
+        action: "warden.security.ssh",
+        target: "SSH",
+        title: "SSH accepts passwords",
+        body: "Passwords can be guessed; keys can't. Bots try common passwords on any SSH server they can reach.",
+        fix: "Add your public key to ~/.ssh/authorized_keys, check you can sign in with it, then set PasswordAuthentication no in /etc/ssh/sshd_config and restart the SSH server.",
+        ago: 5 * DAY,
+      }),
+      f({
+        key: "security:containers",
+        area: "security",
+        severity: "medium",
+        action: "warden.security.containers",
+        target: "Containers",
+        title: "1 container can take over this server",
+        body: "Each of these is as good as root on the host, so if one is broken into, so is the server: portainer (the Docker socket).",
+        fix: "Keep these only where the app needs them (Portainer and Watchtower need the socket). A socket proxy such as tecnativa/docker-socket-proxy limits what a container can ask Docker to do.",
+        link: "/containers",
+        ago: 5 * DAY,
+      }),
+      f({
+        key: "security:firewall",
+        area: "security",
+        severity: "low",
+        action: "warden.security.firewall",
+        target: "Firewall",
+        title: "No firewall is on",
+        body: "Behind a home router that is common, but anything listening on this server is reachable by every device on the network, and from the internet if a port is forwarded to it.",
+        fix: "Allow SSH first so you keep access, then turn the firewall on, for example: sudo ufw allow ssh && sudo ufw enable.",
+        ago: 5 * DAY,
+      }),
+    );
+  }
+  if (s.disk) {
+    list.push(
+      f({
+        key: "logs:unlimited",
+        area: "disk",
+        severity: "low",
+        action: "warden.disk.logs",
+        target: "Container logs",
+        title: "4 containers keep logs without a size limit",
+        body: "Their logs grow until the disk is full.",
+        fix: 'Set a limit for all containers in /etc/docker/daemon.json, for example {"log-driver": "json-file", "log-opts": {"max-size": "10m", "max-file": "3"}}, then recreate them.',
+        ago: 3 * DAY,
+      }),
+    );
+  }
+  const rank = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
+  return list.sort((a, b) => rank[a.severity] - rank[b.severity] || Date.parse(b.since) - Date.parse(a.since));
+}
 
 function request(): WardenApproval | null {
   const s = state.get();
@@ -115,6 +199,8 @@ export const handlers: RequestHandler[] = [
       processes: !!inp.processes,
       disk: !!inp.disk,
       network: !!inp.network,
+      security: !!inp.security,
+      cve: (["off", "osv", "trivy"] as CVEScanner[]).includes(inp.cve as CVEScanner) ? (inp.cve as CVEScanner) : "off",
       containersOff: [...new Set((inp.containersOff ?? []).map((n) => String(n).trim()).filter(Boolean))].sort(),
     };
     state.update((s) => {
@@ -140,6 +226,8 @@ export const handlers: RequestHandler[] = [
   }),
 
   api.get("/api/warden/network", () => json(network())),
+
+  api.get("/api/warden/findings", () => json(findings())),
 
   api.put("/api/warden/network/permission", ({ request: req }) => {
     const ask = requireApproval(req, "warden.network.permission", "Allow Warden to fix the network");
