@@ -7,6 +7,7 @@
 // job, and a container update starts one too.
 import type { RequestHandler } from "msw";
 import type { Agent, Approval, Level, MCPSettings } from "@/features/mcp/api";
+import type { ApprovalItem } from "@/features/approvals/api";
 import type { Item } from "@/features/notifications/api";
 import { api, badRequest, body, fail, json, notFound } from "../core/http";
 import { refresh } from "../core/bus";
@@ -109,6 +110,15 @@ export function approvalItems(): Item[] {
 }
 
 export const mcpEnabled = () => state.get().settings.enabled;
+
+/** A request as the approval page reads it. */
+const view = (p: Approval) => ({ ...p, source: "agent" as const, running: running.has(p.id) || undefined });
+
+/** The agents' requests on the shared approval list (warden.ts serves it). */
+export function agentItems(): ApprovalItem[] {
+  if (!state.get().settings.enabled) return [];
+  return approvals().map((p) => ({ id: p.id, source: "agent", who: p.agent.name, summary: p.summary, created: p.created, expires: p.expires, state: p.state }));
+}
 
 function decide(id: string, d: State["decided"][string]) {
   state.update((s) => {
@@ -216,23 +226,26 @@ export const handlers: RequestHandler[] = [
 
   api.get("/api/mcp/approvals", () => json(approvals().map((p) => ({ ...p, running: running.has(p.id) || undefined })))),
 
-  api.get("/api/mcp/approvals/:id", ({ params }) => {
+  // One request on the shared approval API; other ids are Warden's (warden.ts).
+  api.get("/api/approvals/:id", ({ params }) => {
     const p = approvals().find((x) => x.id === params.id);
-    return p ? json({ ...p, running: running.has(p.id) || undefined }) : fail(404, "not_found", "No such request");
+    return p ? json(view(p)) : undefined;
   }),
 
-  api.post("/api/mcp/approvals/:id/deny", ({ params }) => {
+  api.post("/api/approvals/:id/deny", ({ params }) => {
     const p = approvals().find((x) => x.id === params.id);
+    if (!p) return undefined;
     const bad = undecidable(p);
     if (bad) return bad;
     if (running.has(p!.id)) return fail(409, "approval_in_progress", "This request is already being approved");
     decide(p!.id, { state: "denied", at: Date.now() });
     recordAudit({ action: "mcp.approval.denied", target: p!.summary, details: { id: p!.id, tool: p!.tool, agent: p!.agent.name } });
-    return json(approvals().find((x) => x.id === p!.id));
+    return json(view(approvals().find((x) => x.id === p!.id)!));
   }),
 
-  api.post("/api/mcp/approvals/:id/approve", async ({ request, params }) => {
+  api.post("/api/approvals/:id/approve", async ({ request, params }) => {
     const p = approvals().find((x) => x.id === params.id);
+    if (!p) return undefined;
     const bad = undecidable(p);
     if (bad) return bad;
     if (running.has(p!.id)) return fail(409, "approval_in_progress", "This request is already being approved");
@@ -269,6 +282,6 @@ export const handlers: RequestHandler[] = [
       ...(request.headers.get("X-Wargo-Elevation") ? { elevation: "sudo" } : {}),
       details: { id: p!.id, tool: p!.tool, agent: p!.agent.name, status: res.status },
     });
-    return json(approvals().find((x) => x.id === p!.id));
+    return json(view(approvals().find((x) => x.id === p!.id)!));
   }),
 ];

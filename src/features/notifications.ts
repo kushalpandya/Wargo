@@ -14,6 +14,7 @@ import { CONTAINERS } from "./host";
 import { currentTorrents } from "./torrents";
 import { currentSessions } from "./media";
 import { approvalItems } from "./mcp";
+import { wardenNotifications } from "./warden";
 
 const DEFAULTS: Record<Category, Mode> = {
   "download.started": "push",
@@ -25,6 +26,9 @@ const DEFAULTS: Record<Category, Mode> = {
   "download.error": "push",
   "disk.full": "push",
   "agent.approval": "push",
+  "warden.fixed": "app",
+  "warden.problem": "push",
+  "warden.approval": "push",
 };
 
 interface State {
@@ -64,6 +68,7 @@ function seeded(): Item[] {
     ...(errored
       ? [item("n-dlerror", "download.error", "Download error", `${errored.name}: ${errored.errorString}`, "/torrents?tab=downloads", 6 * HOUR)]
       : []),
+    item("n-volumes", "warden.problem", "2 Docker volumes are not used by any container", "Warden never removes volumes: one may hold a stopped project's data.", "/system/audit?source=warden", 3 * 24 * HOUR - 2 * MIN),
     item("n-finished", "download.finished", "Download finished", "archlinux-2024.11.01-x86_64.iso", "/torrents?tab=downloads", 2 * 24 * HOUR),
   ];
 }
@@ -86,8 +91,8 @@ function eta(s: number) {
   return `${Math.floor(s / 3600)}h ${Math.round((s % 3600) / 60)}m left`;
 }
 
-/** Every item Recent can show: the seeded ones and the agents' requests. */
-const allItems = (): Item[] => [...seeded(), ...approvalItems()];
+/** Every item Recent can show: the seeded ones and the agents' and Warden's requests. */
+const allItems = (): Item[] => [...seeded(), ...approvalItems(), ...wardenNotifications()];
 
 function active(): Active[] {
   const s = settings();

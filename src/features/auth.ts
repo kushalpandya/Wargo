@@ -10,6 +10,7 @@ import { DAY, HOUR, MIN } from "../core/rand";
 import { DEMO_USER, HOST } from "./host";
 import { jellyfinStatus, plexStatus, prowlarrStatus, transmissionStatus } from "./integrations";
 import { updateIntervalMs } from "./checks";
+import { wardenEnabled } from "./warden";
 import { mcpEnabled } from "./mcp";
 import { removeFinished } from "./torrents";
 
@@ -181,6 +182,7 @@ export const authHandlers = [
       jellyfin: mediaCap(jellyfinStatus()),
       media: mediaCaps(),
       mcp: { enabled: mcpEnabled() },
+      warden: { enabled: wardenEnabled(), areas: ["containers", "processes", "disk", "network"] },
       pkg: { backend: "apt", available: true, distro: "debian" },
       files: {
         roots: [

@@ -18,6 +18,7 @@ import { handlers as media } from "./media";
 import { handlers as weather } from "./weather";
 import { handlers as notifications } from "./notifications";
 import { handlers as mcp } from "./mcp";
+import { handlers as warden } from "./warden";
 
 export const extraHandlers: (RequestHandler | WebSocketHandler)[] = [
   ...jobHandlers,
@@ -36,4 +37,5 @@ export const extraHandlers: (RequestHandler | WebSocketHandler)[] = [
   ...media,
   ...notifications,
   ...mcp,
+  ...warden,
 ];

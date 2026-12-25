@@ -286,6 +286,7 @@ function generate(): AuditEntry[] {
   });
 
   agentActivity(now, r, add);
+  wardenActivity(now, add);
 
   out.sort((a, b) => a.t - b.t);
   const kept = out.filter((e) => e.t < now);
@@ -306,6 +307,50 @@ function generate(): AuditEntry[] {
       ...(ROUTES[e.action] && (source === "user" || source === "agent") ? { route: ROUTES[e.action] } : {}),
       version: VERSION,
     };
+  });
+}
+
+/**
+ * What Warden (warden.ts) did on its own over the last days: a container
+ * restart, a cleanup, a network outage it fixed, and
+ * what it found and left to the owner.
+ */
+function wardenActivity(now: number, add: (t: number, e: Omit<Draft, "t">) => void) {
+  const w = { ip: "local", ua: "", source: "warden" as const };
+  add(now - 6 * DAY, { ip: LAPTOP_IP, ua: LAPTOP_UA, action: "warden.settings", target: "", result: "ok", details: { enabled: true, containers: true, processes: true, disk: true, network: true } });
+  add(now - 4 * DAY - 3 * HOUR, {
+    ...w,
+    action: "warden.containers.restart",
+    target: "jellyfin",
+    result: "ok",
+    durationMs: 8400,
+    details: { attempt: 1, of: 3, reason: "Its health check failed 3 times in a row.", result: "Restarted jellyfin; healthy again" },
+  });
+  add(now - 3 * DAY, {
+    ...w,
+    action: "warden.disk.images",
+    target: "Docker images",
+    result: "ok",
+    durationMs: 12_300,
+    details: { reason: "Cleanup (weekly): images no container uses, beyond one older release per image to roll back to.", freed: 4_830_000_000, result: "Removed 9 Docker images, freeing 4.5 GB", removed: ["nextcloud:29", "postgres:15", "redis:7.2", "lscr.io/linuxserver/radarr (3f2a9c1d)"] },
+  });
+  add(now - 3 * DAY + MIN, { ...w, action: "warden.disk.builds", target: "Docker build cache", result: "ok", details: { freed: 812_000_000, result: "Cleared Docker's build cache, freeing 774.4 MB" } });
+  add(now - 3 * DAY + 2 * MIN, {
+    ...w,
+    action: "warden.disk.volumes",
+    target: "Docker volumes",
+    result: "found: 2 Docker volumes are not used by any container",
+    details: { volumes: ["old-nextcloud_db", "test_data"], count: 1 },
+  });
+  add(now - 30 * HOUR, { ...w, action: "warden.network.outage", target: "eth0", result: "started: the network connection dropped", details: { step: "link", gateway: "192.168.1.1" } });
+  add(now - 30 * HOUR + 70_000, { ...w, action: "warden.network.reconnect", target: "eth0", result: "ok", details: { step: "link", attempt: 1, of: 2, result: "Reconnect eth0" } });
+  add(now - 30 * HOUR + 95_000, {
+    ...w,
+    action: "warden.network.outage",
+    target: "eth0",
+    result: "ended: The network was down for 1 min (the network connection dropped); back after Warden's fix: Reconnect eth0",
+    durationMs: 95_000,
+    details: { step: "link", fixes: ["Reconnect eth0"], fixedBy: "Reconnect eth0" },
   });
 }
 
@@ -389,7 +434,7 @@ function hex(r: () => number, n: number) {
 
 // Version 4: entries say who made them (browser, Wargo, job or agent) and
 // carry the request, session, duration and output fields.
-const log = persisted<AuditEntry[]>("audit", generate, 4);
+const log = persisted<AuditEntry[]>("audit", generate, 5);
 
 /** Reads the log file an entry's output names (updates.ts provides it), or null when it is no longer kept. */
 let readLog: (path: string) => string[] | null = () => null;
@@ -415,11 +460,13 @@ export function recordAudit(e: {
   details?: unknown;
   system?: boolean;
   job?: boolean;
+  /** Done by Warden (warden.ts). */
+  warden?: boolean;
   ref?: number;
   durationMs?: number;
   output?: AuditOutput;
 }): number {
-  const source: AuditSource = e.job ? "job" : e.system ? "system" : "user";
+  const source: AuditSource = e.job ? "job" : e.warden ? "warden" : e.system ? "system" : "user";
   const user = source === "user";
   let id = 0;
   log.update((l) => {
@@ -459,7 +506,7 @@ export const handlers: (RequestHandler | WebSocketHandler)[] = [
     const actions = q.getAll("action");
     if (actions.length > 10) return badRequest("too many actions");
     const source = q.get("source") ?? "";
-    if (source && !["user", "system", "job", "agent"].includes(source)) return badRequest("invalid source");
+    if (source && !["user", "system", "job", "agent", "warden"].includes(source)) return badRequest("invalid source");
     const agent = q.get("agent") ?? "";
     const ref = Number(q.get("ref")) || 0;
     const rows: AuditEntry[] = [];
