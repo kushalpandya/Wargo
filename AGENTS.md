@@ -46,6 +46,7 @@ License: AGPL-3.0-only. Every source file starts with `SPDX-License-Identifier: 
 |---|---|
 | `about` | Facts about the running process (About page) |
 | `appearance` | Accent colour setting shared across devices |
+| `approvals` | Shared approval registry (`/api/approvals`): agents' and Warden's requests, one cap |
 | `audit` | Audit log: `Event`, `Log.Write`, `WriteFolded`, redaction (`redact.go`), pruning |
 | `auth` | PAM / shadow sign-in, TOTP, passkeys, recovery codes, sessions, CSRF, host check, throttle |
 | `brew` | Homebrew checks and upgrades, askpass handoff for casks |
@@ -65,9 +66,11 @@ License: AGPL-3.0-only. Every source file starts with `SPDX-License-Identifier: 
 | `libproc`, `plist` | macOS process data; Apple plist decoding |
 | `mcp` | Agents: tokens, settings, `/mcp` endpoint, tools, approvals |
 | `metrics` | Sampler and in-memory history (`metrics` topic), public IP |
+| `netwatch` | Warden's network area: step checks, outages, reconnect fixes, polkit permission, Gluetun leak check. macOS restarts the route's network service with `networksetup`; off and on run as one script in its own session (fixed script, name as `$1`), so a crash can't leave it off |
 | `netx` | Outbound HTTP helpers: bounded reads, transports, `NoRedirects` |
 | `notify` | Notification center, categories, Web Push (RFC 8291, VAPID) |
 | `pkg` | OS package updates (pacman/pamac, apt, dnf, zypper, apk) |
+| `pkgcache` | Which cached pacman packages are stale (shared by the preview and the root helper) |
 | `privd`, `privproto` | wargo-privd service and its wire protocol |
 | `procs` | Process list and signals (`procs` topic) |
 | `schedule` | "Check every N hours" at fixed times, shared by update checks |
@@ -76,6 +79,10 @@ License: AGPL-3.0-only. Every source file starts with `SPDX-License-Identifier: 
 | `store` | SQLite, migrations, settings KV, `Seal` / `Unseal` |
 | `sysevents` | System Monitor Events: journal, Docker events, audit log |
 | `term` | PTY terminals over WebSocket (host, root, container shells) |
+| `secwatch` | Warden's security area, host half: firewall state, sshd config, failed SSH logins (report only) |
+| `vulns` | Image vulnerability lookups: package lists (dpkg, apk), OSV.dev client, CVSS v3 scores, Trivy report parsing |
+| `warden` | Warden engine: settings, fixes with attempt limits, findings, approvals provider, cleanup schedule |
+| `watchdog` | sd_notify (`READY`, `WATCHDOG`) and the self-check that restarts a hung Wargo |
 | `weather` | Open-Meteo weather on Home |
 
 `web/src` layout: `app/` (routes, `Layout`, session and capabilities, elevation dialog, `pageSlots`),
@@ -127,7 +134,7 @@ else to the SPA. Unknown `/api/` paths return `not_found` JSON.
 per browser at `/ws/events?topics=a,b`; the client resends `{"topics":[...]}` as listeners mount and
 unmount (max 64 topics). `Hub.Sticky` replays the last message to new subscribers. `Hub.Subscribers`
 lets pollers work only while someone watches. Topics: `metrics`, `procs`, `containers`,
-`containers.stats`, `jobs`, `jobs.log`, `notifications`, `transmission`, `pkg`, `brew`.
+`containers.stats`, `jobs`, `jobs.log`, `notifications`, `transmission`, `pkg`, `brew`, `warden`.
 
 **Store and secrets.** `<data_dir>/wargo.db` (WAL, `foreign_keys`, `busy_timeout`, max one open
 connection); migrations are an append-only slice applied by `PRAGMA user_version`: add a new entry,
@@ -145,7 +152,7 @@ a job's end is audited and linked to the request that started it.
 In app and push). Features report through `Raise`, `Resolve`, `Reconcile`, `SetDownloads`, `SetStreams`,
 `ReportUpdates`, `ReportDisks`. Categories: `download.started`, `download.finished`, `download.error`,
 `stream.started`, `container.unhealthy`, `container.failed`, `updates.found`, `disk.full`,
-`agent.approval`. Push is Web Push with RFC 8291 encryption and a sealed VAPID key.
+`agent.approval`, `warden.fixed` (in app by default), `warden.problem`, `warden.approval`. Push is Web Push with RFC 8291 encryption and a sealed VAPID key.
 
 **Elevation.** A route needing root returns `Elevate.ErrRequired(action, target)` (403
 `elevation_required` with methods); `web/src/lib/api.ts` prompts and retries once with the
@@ -181,6 +188,54 @@ call the private mux in process. `Admin` tools (`apply_os_updates`, `upgrade_hom
 `update_container`) store the exact request and replay it only when the owner approves in the web app
 (`/approve/:id`); at most 10 pending per agent, 50 total.
 
+**Approvals.** `internal/approvals.Registry` (`Deps.Approvals`) serves `GET /api/approvals`,
+`GET /api/approvals/{id}` and `POST /api/approvals/{id}/{approve|deny}` over providers (MCP and Warden),
+each listing `Item`s (`id`, `source`, `who`, `summary`, `created`, `expires`, `state`). It enforces the
+shared cap of 50 pending; the page is `web/src/features/approvals/Approve.tsx`. Agent tokens are
+refused.
+
+**Warden.** Self-healing, off by default. `warden.Engine` is built in `server.New` as `Deps.Warden`;
+settings (`warden.settings`: main switch, areas `containers`, `processes`, `disk`, `network`,
+`security`, `cve` scanner `off|osv|trivy` (default off), `containersOff`) at `GET|PUT /api/warden/settings` and `PUT /api/warden/containers/{name}`;
+capabilities `warden: {enabled, areas}` list only areas a feature offered (`Offer(area)`). Features
+describe a `warden.Fix` (area, action, target, summary, reason, exact steps, `Limit`, `Run`) and call
+`Do`: a fix with `Admin: false` runs at once; `Admin: true` becomes a Warden approval request (12 h,
+`Expires` overrides; at most 10 pending) and `Run` gets the approving request so `Elevate.Run` works.
+`Run` returning `elevation_required` or `warden.Busy(why)` records nothing (Busy writes a skip). Attempts
+are limited per key (default 3 in 30 min, backoff from 1 min, giving up only after the last one's
+wait); after that one `warden.gave_up` entry and notification plus a high finding, and no more
+tries until `Resolved` or the fix goes unasked for a whole window (then the finding closes; stored
+gave-up findings are re-marked at start so this survives restarts). `Limit.Rate` (cleanups use
+`CleanupLimit`) paces without ever giving up; `Limit.Retry` starts a given-up fix over after that
+long (network fixes: 30 min). A denied request declines its key for 7 days, an
+expired one for 1 day (kept across `Resolved`). `ErrSkipped` / `ErrGaveUp` / `ErrDeclined` tell
+the caller. What Warden won't
+fix is a `Finding` (`findings.go`: key, area, `Severity` critical/high/medium/low/info, title, body,
+fix, link, details) opened with `Report` and closed with `Resolved(key)` (`Withdraw(key)` closes a request still waiting for it, used when a process exits); findings persist under
+`warden.findings`, are listed by `GET /api/warden/findings` (severity, then newest; areas that are
+off hidden) and shown on Home. Low and info findings never notify; security findings notify from
+high, others from medium. Audit entries for findings are folded per day. Pending approval
+requests live in memory (a `Run` can't be stored) with a record under `warden.asks`; at start,
+lost ones are closed (`warden.approval.expired`) and a lost disk request makes the cleanup due
+again. `Changed()` is closed on every settings save so slow loops (security) can check soon after.
+`Cleanup(fn)` registers a disk cleanup run weekly and when a disk
+passes 90% (`ReportDisks`, at most every 6 h); the clock starts when the disk area is
+switched on (or at the first check), and nothing runs in the week after (`warden.cleanup.start`),
+disk-full runs included. Disk readings count only while the area is on and clear on recovery. All entries use audit source `warden`
+(`audit.WriteAs`). Areas: `internal/docker/heal.go` and `cleanup.go`, `internal/procs/warden.go`,
+`internal/pkg/warden.go`, `internal/brew/warden.go`, `internal/netwatch`, `internal/secwatch` and
+`internal/docker/security.go` (ports past the firewall, privileged/socket/host-PID/SYS_ADMIN
+containers, host network) and `cve.go`. Image scans (`docker.cve`, by image ID, daily and on new
+IDs) only report fixable critical and high vulnerabilities, as one finding. OSV mode reads
+`/etc/os-release` and the dpkg/apk database through `GET /containers/{id}/archive` and posts to
+`api.osv.dev`; Trivy mode runs the pinned `vulns.TrivyImage` (`aquasec/trivy:0.77.0`) with
+`--image-src remote` on the image's RepoDigest, no socket, `CapDrop ALL`, and the labelled
+`wargo-trivy-cache` volume (removed when another scanner is picked; cleanup keeps the Trivy image
+while it is the scanner). Honors the `autoheal=false`
+and `autoheal.stop.timeout` labels. The watchdog (`internal/watchdog`, started in `Server.Run`) is
+separate: systemd `Type=notify` + `WatchdogSec`, or exit on macOS after 3 min of failed self-checks
+while Warden is on.
+
 ## 4. Conventions
 
 **API.** JSON in and out. Write with `httpx.OK(w, v)` / `httpx.JSON`; fail with `httpx.Fail(w, r, err)`
@@ -198,6 +253,8 @@ Non-GET requests need `X-Wargo-CSRF` equal to the session's token (double-submit
 "area.verb", Target, Err, Details, Output, Duration})`. Names are dotted lowercase
 (`containers.update`, `pkg.upgrade`, `term.open`, `mcp.refused`). Use `WriteFolded` for repetitive
 reads. Background failures are logged on change, not every run. Use `audit.WithCode` for stable codes.
+Warden writes with source `warden`; results other than `ok`, `canceled` and `error: ...` (`found: `,
+`skipped: `, `gave up after N attempts`, `started: `, `ended: `) are notes, not errors, in the UI.
 
 **Secrets.** Store secrets only sealed (`Store.Seal`). Never return them in responses (return
 presence flags), never put them in logs, audit details or errors. `audit.Redact` is a safety net, not
@@ -217,12 +274,18 @@ a `mediaServer` descriptor and a provider embedding `serverProvider` that implem
 rules (`discover.go`, `native.go`), settings routes, a settings card in
 `web/src/features/settings/Integrations.tsx`, and provider labels in `web/src/features/media/labels.ts`.
 
+**Adding a Warden fix.** In the feature that knows the area, call `d.Warden.Offer(area)` and
+describe each fix as a `warden.Fix` with the exact steps shown to the owner, a dotted
+`warden.<area>.<verb>` action and a `Limit`. Set `Admin: true` for anything needing root or that
+could stop deliberate work, and run it through `Elevate.Run(r, ...)` with the approving request.
+Never act on Wargo's own container. Describe it in the Warden section of `docs/SECURITY.md` and add tests next to the area.
+
 **Adding an MCP tool.** Define a `ToolSpec` (use `readSpec(name, desc, needs, patterns...)` for
 read tools), set `Level`, annotations, `Needs` and the exact `Routes`, register it with `addTool` in
 `addReadTools` or `addActTools`, wrap third-party text with `untrusted(...)`, and add tests next to
 `tools_read_test.go` / `tools_act_test.go`. Document it in `docs/MCP.md`.
 
-**Adding a settings card.** Settings sections are `General`, `Appearance`, `Integrations`, `Security`
+**Adding a settings card.** Settings sections are `General`, `Maintenance` (Updates, Warden), `Appearance`, `Integrations`, `Security`
 in `web/src/features/settings/`. Build cards from `Card`, `CardHeader`, `CardBody`
 (`components/ui/card`) and rows from `SettingRow` / `SettingsStack` (`settings/shared.tsx`). Save with
 `useSettingsSave({queryKey, scope, put, onSaved})` (`settings/save.ts`; optimistic, serialized per
@@ -307,7 +370,16 @@ Integrations, push, MCP, audit:
 23. Audit output is redacted (`audit.Redact`: passwords, tokens, `--token value`, `wargo_` tokens), tails
     capped at 80 lines / 8 KB (`maxOutputLines`, `maxOutputBytes`), about 32 MB total
     (`maxOutputTotal`); a failed admin file read keeps no output. Each request has `X-Request-ID`.
-24. Outbound TLS uses Go defaults (no `CurvePreferences` anywhere), so `X25519MLKEM768` is negotiated
+24. Warden runs on its own only what Wargo's user may already do; anything needing root waits for
+    the owner's approval (`Fix.Admin`). The one exception is network repair, unlocked once by the
+    owner: a polkit rule (`/etc/polkit-1/rules.d/49-wargo-warden.rules`, helper op `polkit-network`,
+    marker-checked on removal) allowing only NetworkManager `network-control`, networkd
+    `reconfigure` and `restart` of NetworkManager, systemd-networkd and systemd-resolved for Wargo's
+    user. In container mode the same rule's presence gates those fixed host commands. Volumes and
+    Wargo's own container are never touched (the only volume Warden removes is its own labelled
+    Trivy cache). The security area only reports: Warden never changes firewall rules or bans
+    addresses. Warden settings refuse agent tokens.
+25. Outbound TLS uses Go defaults (no `CurvePreferences` anywhere), so `X25519MLKEM768` is negotiated
     when the peer supports it. Do not pin curves.
 
 ## 6. Build, test and run
@@ -383,6 +455,7 @@ make clean
 | Plex / Jellyfin | Real Plex Media Server and Jellyfin 12.4, read-only |
 | Sign-in | Unit tests, virtual authenticator, passkey on the main install, container-mode shadow sign-in; native PAM sign-in not tried |
 | sudo approval, wargo-privd | Prompt tested, sudo never run; privd as a normal user on a test socket, root path not tried |
+| Warden | Unit tests with fakes (Docker, platform, clock); a test instance in container mode on the author's server (Manjaro): security checks, OSV and Trivy scans, first disk cleanup (images, AUR builds, Homebrew, pacman request), Home feed. Network outages and the polkit grant not yet tried there |
 | macOS | Native dev builds (`scripts/dev.sh`) and LaunchAgent on Apple Silicon; Linux tests in a Colima arm64 VM |
 
 Rows record manual testing as last noted (from the 1.0 status notes, plus Jellyfin); areas without a
@@ -408,13 +481,21 @@ unpublished; macOS has no OS updates, System Events, sensors or privd.
   (CI enforces the shared library list and glibc 2.28).
 - Release tests run as an unprivileged user on purpose: privd checks behave differently as root.
 - Docs-only commits skip CI (`paths-ignore`).
+- `docker.Service.List(ctx, fresh)` reuses its list for 1 s, or up to a minute while the events
+  stream is followed (each container event clears it); update and probe results are applied on
+  every call. `inspectConfig` caches inspect data the same way for readers of configuration only.
+  Background checks read through these; anything that acts on containers lists fresh.
 - GitHub Pages has no SPA fallback: `build.sh` copies `index.html` to `404.html` so demo deep links
   (`/Wargo/system/events`) open, with HTTP status 404. The manifest is rewritten for `/Wargo/`.
 - Linked anchors that must not change: `docs/INSTALL.md#macos` (install.sh),
   `docs/INSTALL.md#access-from-anywhere` (install.sh; also holds proxy and post-quantum guidance),
   `docs/INSTALL.md#docker-install`, `docs/SECURITY.md#container-mode` (Dockerfile), `docs/DOCKER.md`
   (image label `org.opencontainers.image.documentation`, install.sh, `cmd/wargo/main.go`,
-  `internal/host/check.go`, compose file). SECURITY.md's agents section is `## AI agents (MCP)`.
+  `internal/host/check.go`, compose file), `docs/SECURITY.md#warden` (README, MCP.md) and
+  `#known-vulnerabilities`. SECURITY.md's agents section is `## AI agents (MCP)`.
+- `deploy/systemd/wargo@.service` is `Type=notify` with `WatchdogSec=2min`: Wargo must send
+  `READY=1` once listening (`watchdog.Run`) or systemd fails the start, and a self-check that fails
+  for two minutes gets it restarted.
 - Tarballs ship `docs/`, `README.md`, `config.example.toml`, `deploy/`; nfpm packages ship `docs/`,
   `config.example.toml` and the PAM and systemd files. AGENTS.md is not shipped.
 - On a native install loopback is a trusted proxy by default, so local programs can spoof
