@@ -28,6 +28,7 @@ const (
 	SourceSystem = "system" // Wargo itself: background checks, start and stop
 	SourceJob    = "job"    // the end of a long-running job started earlier
 	SourceAgent  = "agent"  // a tool call made by an authorized agent over MCP
+	SourceWarden = "warden" // Warden: what it fixed or cleaned up on its own, or after approval
 )
 
 // Results other than "ok" and "error: …".
@@ -187,6 +188,7 @@ type (
 	sessionKey   struct{}
 	agentKey     struct{}
 	refKey       struct{}
+	sourceKey    struct{}
 )
 
 // now is the clock, a variable so tests can move it.
@@ -202,6 +204,13 @@ func WithAgent(ctx context.Context, a AgentRef) context.Context {
 func AgentFrom(ctx context.Context) (AgentRef, bool) {
 	a, ok := ctx.Value(agentKey{}).(AgentRef)
 	return a, ok
+}
+
+// WithSource tags the request context so its entries get source src
+// instead of "user" (an action Warden asked for and the owner approved:
+// its entries are Warden's, with the approving session and IP).
+func WithSource(ctx context.Context, src string) context.Context {
+	return context.WithValue(ctx, sourceKey{}, src)
 }
 
 // WithElevation tags the request context with how it was elevated.
@@ -298,11 +307,31 @@ func (l *Log) originOf(r *http.Request) origin {
 	o.elevation, _ = ctx.Value(elevationKey{}).(string)
 	o.session, _ = ctx.Value(sessionKey{}).(string)
 	o.ref, _ = ctx.Value(refKey{}).(int64)
+	if src, _ := ctx.Value(sourceKey{}).(string); src != "" {
+		o.source = src
+	}
 	if a, ok := AgentFrom(ctx); ok {
 		o.source = SourceAgent
 		o.agent = &a
 	}
 	return o
+}
+
+// WriteAs records ev for work Wargo does on its own under source (for
+// example SourceWarden), with no request, and returns the entry's ID.
+func (l *Log) WriteAs(source string, ev Event) int64 {
+	if l == nil {
+		return 0
+	}
+	return l.write(origin{source: source, ip: "local"}, ev)
+}
+
+// WriteFoldedAs is WriteFolded for work under source with no request.
+func (l *Log) WriteFoldedAs(source string, ev Event, window time.Duration) int64 {
+	if l == nil {
+		return 0
+	}
+	return l.writeFolded(origin{source: source, ip: "local"}, ev, window)
 }
 
 // Write records ev, with r's context (nil r: a system entry), and returns
@@ -325,7 +354,10 @@ func (l *Log) WriteFolded(r *http.Request, ev Event, window time.Duration) int64
 	if l == nil {
 		return 0
 	}
-	o := l.originOf(r)
+	return l.writeFolded(l.originOf(r), ev, window)
+}
+
+func (l *Log) writeFolded(o origin, ev Event, window time.Duration) int64 {
 	var agentID string
 	if o.agent != nil {
 		agentID = o.agent.ID
@@ -338,8 +370,7 @@ func (l *Log) WriteFolded(r *http.Request, ev Event, window time.Duration) int64
 		ORDER BY id DESC LIMIT 1`,
 		o.source, agentID, ev.Action, clip(Redact(ev.Target), maxTarget)).Scan(&id, &ts, &details)
 	if err == nil && now().Sub(time.Unix(ts, 0)) < window {
-		d := map[string]any{}
-		_ = json.Unmarshal([]byte(details.String), &d)
+		d := jsonObject([]byte(details.String))
 		n, _ := d["count"].(float64)
 		d["count"] = int(n) + 1
 		b, _ := json.Marshal(d)
@@ -350,15 +381,22 @@ func (l *Log) WriteFolded(r *http.Request, ev Event, window time.Duration) int64
 			return id
 		}
 	}
-	d := map[string]any{}
-	if ev.Details != nil {
-		if b, err := json.Marshal(ev.Details); err == nil {
-			_ = json.Unmarshal(b, &d)
-		}
-	}
+	b, _ := json.Marshal(ev.Details)
+	d := jsonObject(b)
 	d["count"] = 1
 	ev.Details = d
 	return l.write(o, ev)
+}
+
+// jsonObject decodes b as a JSON object, or returns an empty one (b is
+// "null" for nil Details, or not an object).
+func jsonObject(b []byte) map[string]any {
+	var d map[string]any
+	_ = json.Unmarshal(b, &d)
+	if d == nil {
+		d = map[string]any{}
+	}
+	return d
 }
 
 func resultOf(ev Event) string {

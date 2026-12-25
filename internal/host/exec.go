@@ -265,3 +265,8 @@ func FirstLine(stderr string, err error) string {
 	}
 	return l
 }
+
+// UnitActive reports whether systemd unit is active on the host.
+func UnitActive(ctx context.Context, unit string) bool {
+	return Command(ctx, "systemctl", "is-active", "--quiet", unit).Run() == nil
+}

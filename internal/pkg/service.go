@@ -173,6 +173,7 @@ func New(d *server.Deps) *Service {
 	}
 	d.Audit.AllowLogs(s.openAuditLog)
 	s.be = Detect(s.osr, hasBin)
+	defer s.useWarden(d.Warden)
 	if s.be != nil {
 		switch b := s.be.(type) {
 		case *pamacBackend:

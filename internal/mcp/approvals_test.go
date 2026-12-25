@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/kushalpandya/wargo/internal/approvals"
 	"github.com/kushalpandya/wargo/internal/audit"
 	"github.com/kushalpandya/wargo/internal/auth"
 	"github.com/kushalpandya/wargo/internal/config"
@@ -57,6 +59,7 @@ type approvalHarness struct {
 	token   string
 	ts      *httptest.Server
 
+	reg   *approvals.Registry
 	mu    sync.Mutex
 	got   []received
 	clock time.Time
@@ -88,7 +91,8 @@ func newApprovalHarness(t *testing.T, origins []string) *approvalHarness {
 		t.Fatal(err)
 	}
 	t.Cleanup(center.Close)
-	s, err := New(&server.Deps{Cfg: cfg, Store: st, Audit: al, Proxy: proxy, Auth: au, Notify: center})
+	reg := approvals.New()
+	s, err := New(&server.Deps{Cfg: cfg, Store: st, Audit: al, Proxy: proxy, Auth: au, Notify: center, Approvals: reg})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,6 +106,8 @@ func newApprovalHarness(t *testing.T, origins []string) *approvalHarness {
 	}
 	s.SetAPI(h.api)
 	s.Register(h.api)
+	reg.Register(h.api)
+	h.reg = reg
 	h.browser = au.Require(h.api)
 	h.api.HandleFunc("POST /api/things/{id}", httpx.Handler(h.thing))
 	addTool(s, pokeSpec, func(ctx context.Context, req *sdk.CallToolRequest, in pokeIn) (*sdk.CallToolResult, pendingOut, error) {
@@ -940,5 +946,71 @@ func TestApproveRechecksAgentAndSettings(t *testing.T) {
 	}
 	if p := h.pending(t, id); p.State != StatePending {
 		t.Fatalf("state %s", p.State)
+	}
+}
+
+// otherSource is a second approval source (Warden in Wargo) for the
+// shared API and the shared cap.
+type otherSource struct{ items []approvals.Item }
+
+func (o *otherSource) Items() []approvals.Item { return o.items }
+func (o *otherSource) View(id string) (any, bool) {
+	for _, it := range o.items {
+		if it.ID == id {
+			return it, true
+		}
+	}
+	return nil, false
+}
+func (o *otherSource) Approve(*http.Request, string) (any, error) { return nil, nil }
+func (o *otherSource) Deny(*http.Request, string) (any, error)    { return nil, nil }
+
+// The shared approval API serves an agent's request like the MCP one:
+// same view with its source, approve with the credential round trip.
+func TestSharedApprovalAPI(t *testing.T) {
+	h := newApprovalHarness(t, []string{testOrigin})
+	h.needElevation = true
+	cs := h.client(t, h.token, false)
+	id := h.request(t, cs, "s1", "").Approval.ID
+
+	w := h.browse(t, "GET", "/api/approvals", nil)
+	var list []approvals.Item
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &list) != nil || len(list) != 1 || list[0].ID != id || list[0].Source != "agent" {
+		t.Fatalf("list: %d %s", w.Code, w.Body)
+	}
+	w = h.browse(t, "GET", "/api/approvals/"+id, nil)
+	var p Pending
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Source != "agent" || p.Tool != "poke_thing" {
+		t.Fatalf("get: %d %s", w.Code, w.Body)
+	}
+	w = h.browse(t, "POST", "/api/approvals/"+id+"/approve", nil)
+	if w.Code != 403 || errorCode(t, w) != "elevation_required" {
+		t.Fatalf("approve without credential: %d %s", w.Code, w.Body)
+	}
+	w = h.browse(t, "POST", "/api/approvals/"+id+"/approve", map[string]string{elevate.Header: credential("sudo", "pw")})
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.State != StateApproved {
+		t.Fatalf("approve: %d %s", w.Code, w.Body)
+	}
+	if w = h.browse(t, "GET", "/api/approvals/nope", nil); w.Code != 404 {
+		t.Fatalf("unknown id: %d", w.Code)
+	}
+}
+
+// Requests of other sources count toward the shared cap.
+func TestOtherSourcesShareTheCap(t *testing.T) {
+	old := maxPending
+	maxPending = 3
+	t.Cleanup(func() { maxPending = old })
+	h := newApprovalHarness(t, []string{testOrigin})
+	other := &otherSource{}
+	for i := range 2 {
+		other.items = append(other.items, approvals.Item{ID: fmt.Sprint("w", i), Source: "warden", State: StatePending})
+	}
+	h.reg.Add(other)
+	cs := h.client(t, h.token, false)
+	h.request(t, cs, "c1", "")
+	res, err := cs.CallTool(context.Background(), &sdk.CallToolParams{Name: "poke_thing", Arguments: map[string]any{"id": "c2"}})
+	if err == nil && !res.IsError {
+		t.Fatal("a fourth waiting request was accepted")
 	}
 }

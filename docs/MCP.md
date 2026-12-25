@@ -154,7 +154,7 @@ The agent can follow its request with `approval_status`, and a long job with
   drops them, and the agent has to ask again.
 - **No flooding.** Asking again for the same action returns the same request,
   with no new notification. Each agent can have at most 10 requests waiting,
-  and all agents together at most 50.
+  and all agents and [Warden](SECURITY.md#warden) together at most 50.
 
 ## The audit log
 

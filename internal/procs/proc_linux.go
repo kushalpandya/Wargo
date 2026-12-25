@@ -178,3 +178,13 @@ func (s *Service) verifyTarget(p Proc) error {
 	}
 	return nil
 }
+
+// containerOf is the full id of the container pid runs in, "" for the
+// host or when it can't be read.
+func (s *Service) containerOf(pid int) string {
+	b, err := os.ReadFile(filepath.Join(s.root, strconv.Itoa(pid), "cgroup"))
+	if err != nil {
+		return ""
+	}
+	return containerFromCgroup(b)
+}

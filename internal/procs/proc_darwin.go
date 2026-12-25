@@ -105,3 +105,7 @@ func (s *Service) verifyTarget(p Proc) error {
 	}
 	return nil
 }
+
+// containerOf is "" on macOS: containers run inside Docker's virtual
+// machine, so their processes are not visible here.
+func (s *Service) containerOf(int) string { return "" }

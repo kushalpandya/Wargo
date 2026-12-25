@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -25,6 +26,7 @@ import (
 	"github.com/kushalpandya/wargo/internal/notify"
 	"github.com/kushalpandya/wargo/internal/schedule"
 	"github.com/kushalpandya/wargo/internal/store"
+	"github.com/kushalpandya/wargo/internal/warden"
 )
 
 const (
@@ -53,14 +55,27 @@ type Service struct {
 	// composeCmd runs `docker compose ...`; replaced in tests.
 	composeAvailable func() bool
 
-	mu        sync.Mutex
-	list      []Container
-	listAt    time.Time
+	mu sync.Mutex
+	// list is the last container list, before update and probe results
+	// are applied (see List).
+	list   []Container
+	listAt time.Time
+	// following is set while the events stream is read: every container
+	// event then clears list and the container's config, so both can be
+	// kept longer.
+	following bool
+	// config caches inspect data per container id for callers that read
+	// only its configuration (inspectConfig).
+	config map[string]*inspect
+	// gen counts cache clears: an answer fetched across one is returned
+	// but not cached, since it may predate the event.
+	gen       uint64
 	updates   map[string]UpdateCheck // key: image ref + "|" + image id
 	updating  map[string]bool        // container full ids being updated
 	statsPrev map[string]statsPrev
 	caps      *capsCache
 	probes    *prober // Wargo's own reachability checks
+	cve       *cveState
 
 	runCtx        context.Context // set by Run
 	selfFinishing bool            // finishSelfUpdate is running
@@ -94,6 +109,9 @@ type Service struct {
 	synced          bool
 	startupReported bool
 	dockerAbsent    func() bool
+
+	// heal is Warden's containers area (nil without Options.Warden).
+	heal *healer
 }
 
 // Options configures the optional parts of the service.
@@ -113,6 +131,9 @@ type Options struct {
 	Version string
 	// Notify receives container problems and pending image updates.
 	Notify *notify.Center
+	// Warden restarts unhealthy containers and their dependents when the
+	// owner turned it on.
+	Warden *warden.Engine
 }
 
 // Configure applies opts and loads persisted update results. Call it
@@ -140,6 +161,16 @@ func (s *Service) Configure(o Options) *Service {
 	s.version = o.Version
 	if o.Notify != nil {
 		s.setNotifier(o.Notify)
+	}
+	if o.Warden != nil {
+		s.heal = newHealer(s, o.Warden)
+		if !s.dockerAbsent() {
+			o.Warden.Offer(warden.AreaContainers)
+			o.Warden.Offer(warden.AreaDisk)
+			s.useWardenCleanup(o.Warden)
+			s.cveInit()
+			s.useWardenSecurity(o.Warden)
+		}
 	}
 	s.loadUpdates()
 	return s
@@ -306,14 +337,28 @@ func pathID(r *http.Request) (string, error) {
 	return id, nil
 }
 
-// List returns all containers (cached for 1s unless fresh is set).
+// How long the container list is reused: briefly when Docker's events are
+// not followed, longer while they are (any container event clears it).
+const (
+	listMaxAge         = time.Second
+	listMaxAgeFollowed = time.Minute
+)
+
+// List returns all containers, from the cache unless fresh is set (see
+// listMaxAge). Update and probe results change without Docker events, so
+// they are applied on every call.
 func (s *Service) List(ctx context.Context, fresh bool) ([]Container, error) {
 	s.mu.Lock()
-	if !fresh && s.list != nil && time.Since(s.listAt) < time.Second {
+	maxAge := listMaxAge
+	if s.following {
+		maxAge = listMaxAgeFollowed
+	}
+	if !fresh && s.list != nil && time.Since(s.listAt) < maxAge {
 		l := s.list
 		s.mu.Unlock()
-		return l, nil
+		return s.withResults(l), nil
 	}
+	gen := s.gen
 	s.mu.Unlock()
 	var raw []apiContainer
 	if err := s.c.call(ctx, http.MethodGet, "/containers/json?all=1", nil, &raw); err != nil {
@@ -325,6 +370,18 @@ func (s *Service) List(ctx context.Context, fresh bool) ([]Container, error) {
 		l[i].Self = s.selfID != "" && l[i].FullID == s.selfID
 	}
 	s.mu.Lock()
+	if s.gen == gen {
+		s.list, s.listAt = l, time.Now()
+	}
+	s.raw = raw
+	s.mu.Unlock()
+	return s.withResults(l), nil
+}
+
+// withResults returns a copy of base with update and probe results.
+func (s *Service) withResults(base []Container) []Container {
+	l := slices.Clone(base)
+	s.mu.Lock()
 	for i := range l {
 		if u, ok := s.updates[l[i].Image+"|"+l[i].ImageID]; ok {
 			if u.UpdateAvailable != nil {
@@ -335,21 +392,74 @@ func (s *Service) List(ctx context.Context, fresh bool) ([]Container, error) {
 		}
 	}
 	s.mu.Unlock()
-	for i := range l {
-		if l[i].Health == "" && s.probes != nil {
-			l[i].Probe = s.probes.result(l[i].FullID)
+	if s.probes != nil {
+		for i := range l {
+			if l[i].Health == "" {
+				l[i].Probe = s.probes.result(l[i].FullID)
+			}
 		}
 	}
-	s.mu.Lock()
-	s.list, s.listAt, s.raw = l, time.Now(), raw
-	s.mu.Unlock()
-	return l, nil
+	return l
 }
 
 func (s *Service) invalidate() {
 	s.mu.Lock()
 	s.list = nil
+	s.gen++
 	s.mu.Unlock()
+}
+
+// changed drops what is cached about container id after a Docker event
+// for it: the list, and its config.
+func (s *Service) changed(id string) {
+	s.mu.Lock()
+	s.list = nil
+	delete(s.config, id)
+	s.gen++
+	s.mu.Unlock()
+}
+
+// setFollowing records whether the events stream is read. Either way the
+// caches start over: events may have been missed in between.
+func (s *Service) setFollowing(on bool) {
+	s.mu.Lock()
+	s.following = on
+	s.list = nil
+	clear(s.config)
+	s.gen++
+	s.mu.Unlock()
+}
+
+// inspectConfig returns container id's inspect data for reading its
+// configuration (host config, mounts, labels, log settings), which only
+// changes with a Docker event for it. While events are followed it is
+// cached until then; its State is whatever it was when cached, so
+// callers that need the state inspect afresh.
+func (s *Service) inspectConfig(ctx context.Context, id string) (*inspect, error) {
+	s.mu.Lock()
+	in, ok := s.config[id]
+	following, gen := s.following, s.gen
+	s.mu.Unlock()
+	if ok {
+		return in, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	in = new(inspect)
+	if err := s.c.call(ctx, http.MethodGet, "/containers/"+url.PathEscape(id)+"/json", nil, in); err != nil {
+		return nil, err
+	}
+	if following {
+		s.mu.Lock()
+		if s.following && s.gen == gen {
+			if s.config == nil {
+				s.config = map[string]*inspect{}
+			}
+			s.config[id] = in
+		}
+		s.mu.Unlock()
+	}
+	return in, nil
 }
 
 func (s *Service) publishList(ctx context.Context) {
@@ -661,6 +771,9 @@ func (s *Service) Run(ctx context.Context) {
 	go s.pollStats(ctx)
 	go s.autoCheck(ctx)
 	go s.finishSelfUpdate(ctx)
+	if s.heal != nil {
+		go s.heal.loop(ctx)
+	}
 	if s.hub != nil {
 		go s.probeLoop(ctx)
 	}
@@ -710,6 +823,8 @@ func (s *Service) followEvents(ctx context.Context, path string) error {
 		return err
 	}
 	defer body.Close()
+	s.setFollowing(true)
+	defer s.setFollowing(false)
 	s.syncProblems(ctx)
 	evc := make(chan struct{}, 1)
 	go func() {
@@ -728,7 +843,6 @@ func (s *Service) followEvents(ctx context.Context, path string) error {
 				}
 			case <-timer:
 				timer = nil
-				s.invalidate()
 				s.publishList(ctx)
 			}
 		}
@@ -747,11 +861,20 @@ func (s *Service) followEvents(ctx context.Context, path string) error {
 		if json.Unmarshal(sc.Bytes(), &ev) != nil {
 			continue
 		}
-		if s.watch != nil && (s.selfID == "" || ev.Actor.ID != s.selfID) {
-			s.watch.event(ctx, eventName(ev.Actor.Attributes), ev.Action, eventCode(ev.Action, ev.Actor.Attributes))
+		// exec_* and top events don't change the container.
+		changes := !strings.HasPrefix(ev.Action, "exec_") && ev.Action != "top"
+		if changes {
+			s.changed(ev.Actor.ID)
 		}
-		// exec_* and top events don't change the list.
-		if strings.HasPrefix(ev.Action, "exec_") || ev.Action == "top" {
+		if s.selfID == "" || ev.Actor.ID != s.selfID {
+			if s.watch != nil {
+				s.watch.event(ctx, eventName(ev.Actor.Attributes), ev.Action, eventCode(ev.Action, ev.Actor.Attributes))
+			}
+			if s.heal != nil {
+				s.heal.event(ctx, ev.Actor.ID, eventName(ev.Actor.Attributes), ev.Action)
+			}
+		}
+		if !changes {
 			continue
 		}
 		select {

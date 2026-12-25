@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useDeferredValue, useMemo, useState, type ReactNode } from "react";
+import { useSearchParams } from "react-router";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
-import { Bot, BotMessageSquare, ChevronRight, Copy, FileText, RefreshCw, ScrollText, Timer, User } from "lucide-react";
+import { Bot, BotMessageSquare, ChevronRight, Copy, FileText, RefreshCw, ScrollText, ShieldCheck, Timer, User } from "lucide-react";
 import { api, qs } from "@/lib/api";
 import { copyWithToast } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
@@ -17,7 +18,7 @@ import { StatStrip, type StatItem } from "@/components/ui/stat-strip";
 import { Table, Td, Th, THead, Tr } from "@/components/ui/table";
 import { useAgents } from "@/features/mcp/api";
 
-export type AuditSource = "user" | "system" | "job" | "agent";
+export type AuditSource = "user" | "system" | "job" | "agent" | "warden";
 
 export interface AuditOutput {
   lines?: string[];
@@ -35,7 +36,7 @@ export interface AuditEntry {
   result: string;
   elevation?: string;
   details?: unknown;
-  /** "user": a request from a browser; "system": Wargo itself; "job": the end of a job started earlier; "agent": an agent's MCP tool call. */
+  /** "user": a request from a browser; "system": Wargo itself; "job": the end of a job started earlier; "agent": an agent's MCP tool call; "warden": a fix or cleanup by Warden. */
   source: AuditSource;
   /** The agent (its name at the time) and tool, for source "agent". */
   agent?: { id: string; name: string; tool: string };
@@ -53,8 +54,8 @@ export interface AuditEntry {
 }
 
 type ResultFilter = "all" | "ok" | "error";
-/** "agents": any agent; "agent:<id>": one agent (both asked of the server, so older entries count too). */
-type SourceFilter = "all" | "user" | "wargo" | "agents" | `agent:${string}`;
+/** "warden", "agents": Warden or any agent; "agent:<id>": one agent (all asked of the server, so older entries count too). */
+type SourceFilter = "all" | "user" | "wargo" | "warden" | "agents" | `agent:${string}`;
 
 const PAGE = 100;
 
@@ -83,11 +84,27 @@ const areaOf = (action: string) => AREAS[action.split(".")[0]] ?? "Other";
 
 const isOk = (r: string) => r === "ok";
 const isCanceled = (r: string) => r === "canceled";
+const isError = (r: string) => r.startsWith("error");
 const errorText = (r: string) => r.replace(/^error:\s*/, "");
+
+/** Warden's notes ("found: …", "gave up after 3 attempts", "skipped: …"): neither ok nor an error. */
+function noteOf(r: string): { label: string; tone: "warn" | "neutral" } | undefined {
+  if (isOk(r) || isCanceled(r) || isError(r)) return undefined;
+  const head = r.split(":")[0];
+  const label = head.startsWith("gave up") ? "Gave up" : head.charAt(0).toUpperCase() + head.slice(1);
+  return { label, tone: /^(found|gave up|started|restarting)/.test(r) ? "warn" : "neutral" };
+}
 
 function Result({ r }: { r: string }) {
   if (isOk(r)) return <Badge tone="ok">OK</Badge>;
   if (isCanceled(r)) return <Badge>Canceled</Badge>;
+  const note = noteOf(r);
+  if (note)
+    return (
+      <Badge tone={note.tone} title={r}>
+        {note.label}
+      </Badge>
+    );
   return (
     <Badge tone="crit" title={errorText(r)}>
       Error
@@ -100,11 +117,12 @@ const SOURCES: Record<AuditSource, { label: string; icon: typeof User; title: st
   system: { label: "Wargo", icon: Bot, title: "Done by Wargo itself" },
   job: { label: "Job", icon: Timer, title: "The end of a job started earlier" },
   agent: { label: "Agent", icon: BotMessageSquare, title: "Done by an agent over MCP" },
+  warden: { label: "Warden", icon: ShieldCheck, title: "Done by Warden, on its own or after your approval" },
 };
 
-/** How many identical read-only agent calls an mcp.read entry stands for. */
+/** How many identical entries a folded one stands for (an agent's mcp.read, Warden's warden.skipped). */
 function foldedCount(e: AuditEntry): number | undefined {
-  if (e.action !== "mcp.read") return undefined;
+  if (e.action !== "mcp.read" && e.action !== "warden.skipped") return undefined;
   const n = (e.details as { count?: unknown } | null | undefined)?.count;
   return typeof n === "number" ? n : undefined;
 }
@@ -244,7 +262,12 @@ function AuditSheet({ entry, onOpen, onClose }: { entry: AuditEntry | null; onOp
     >
       {e && (
         <>
-          {!isOk(e.result) && !isCanceled(e.result) && (
+          {noteOf(e.result) && (
+            <Section title="Result">
+              <p className="break-words text-sm">{e.result}</p>
+            </Section>
+          )}
+          {isError(e.result) && (
             <Section title="Error">
               <p className="break-words text-sm text-crit">{errorText(e.result)}</p>
               {e.code && (
@@ -378,7 +401,7 @@ function Summary({ entries }: { entries: AuditEntry[] | null }) {
       failed = 0;
     for (const e of entries) {
       const ok = isOk(e.result);
-      if (!ok && !isCanceled(e.result)) errors++;
+      if (isError(e.result)) errors++;
       if (e.elevation) elevated++;
       if (ok && SIGN_INS.has(e.action)) signIns++;
       if (!ok && SIGN_IN_STEPS.has(e.action)) failed++;
@@ -398,13 +421,15 @@ function Summary({ entries }: { entries: AuditEntry[] | null }) {
 export const AuditPanel = memo(function AuditPanel() {
   const [q, setQ] = useState("");
   const [result, setResult] = useState<ResultFilter>("all");
-  const [source, setSource] = useState<SourceFilter>("all");
+  const [params] = useSearchParams();
+  const [source, setSource] = useState<SourceFilter>(() => (params.get("source") === "warden" ? "warden" : "all"));
   const [area, setArea] = useState("all");
   const [elevated, setElevated] = useState(false);
   const [open, setOpen] = useState<AuditEntry | null>(null);
   const dq = useDeferredValue(q.trim().toLowerCase());
-  // Agent filters go to the server: agent entries can be few among many.
-  const server = source === "agents" ? { source: "agent" } : source.startsWith("agent:") ? { agent: source.slice(6) } : {};
+  // Agent and Warden filters go to the server: their entries can be few among many.
+  const server =
+    source === "agents" ? { source: "agent" } : source === "warden" ? { source: "warden" } : source.startsWith("agent:") ? { agent: source.slice(6) } : {};
   const query = useInfiniteQuery({
     queryKey: ["audit", "list", server],
     queryFn: ({ pageParam }) => api.get<AuditEntry[]>(`/api/audit${qs({ ...server, limit: PAGE, before: pageParam || undefined })}`),
@@ -426,7 +451,7 @@ export const AuditPanel = memo(function AuditPanel() {
     () =>
       all.filter(
         (e) =>
-          (result === "all" || (result === "ok" ? isOk(e.result) : !isOk(e.result) && !isCanceled(e.result))) &&
+          (result === "all" || (result === "ok" ? isOk(e.result) : isError(e.result))) &&
           (source !== "user" || e.source === "user") &&
           (source !== "wargo" || e.source === "system" || e.source === "job") &&
           (area === "all" || areaOf(e.action) === area) &&
@@ -474,6 +499,7 @@ export const AuditPanel = memo(function AuditPanel() {
                 { value: "all", label: "Anyone" },
                 { value: "user", label: "From a browser" },
                 { value: "wargo", label: "Wargo and jobs" },
+                { value: "warden", label: "Warden" },
                 { value: "agents", label: "Agents" },
                 ...agentChoices,
               ]),

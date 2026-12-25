@@ -373,3 +373,41 @@ func TestListLeavesOutputOut(t *testing.T) {
 		t.Fatalf("bad source: %d", w.Code)
 	}
 }
+
+func TestWardenSource(t *testing.T) {
+	l, _ := newLog(t)
+	bg := l.WriteAs(SourceWarden, Event{Action: "warden.container.restart", Target: "gluetun"})
+	r := request("POST", "POST /api/approvals/{id}/approve", "/api/approvals/1/approve")
+	r = r.WithContext(WithSource(WithElevation(r.Context(), "passkey"), SourceWarden))
+	approved := l.Write(r, Event{Action: "warden.disk.packages", Target: "pacman", Ref: bg})
+	l.Write(request("GET", "GET /api/x", "/api/x"), Event{Action: "files.read", Target: "a"})
+
+	e, _ := get(t, l, bg)
+	if e.Source != SourceWarden || e.IP != "local" || e.Session != "" {
+		t.Fatalf("background entry = %+v", e)
+	}
+	e, _ = get(t, l, approved)
+	if e.Source != SourceWarden || e.Session != "sess0001" || e.Elevation != "passkey" || e.Ref != bg {
+		t.Fatalf("approved entry = %+v", e)
+	}
+
+	mux := http.NewServeMux()
+	l.Register(mux)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/audit?source=warden", nil))
+	var out []Entry
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil || len(out) != 2 {
+		t.Fatalf("source=warden: %d %s", w.Code, w.Body)
+	}
+
+	// Folding keeps Warden's repeats apart from other sources.
+	a := l.WriteFoldedAs(SourceWarden, Event{Action: "warden.skipped", Target: "plex"}, time.Hour)
+	b := l.WriteFoldedAs(SourceWarden, Event{Action: "warden.skipped", Target: "plex"}, time.Hour)
+	if a != b {
+		t.Fatalf("fold: %d != %d", a, b)
+	}
+	e, _ = get(t, l, a)
+	if !strings.Contains(string(e.Details), `"count":2`) {
+		t.Fatalf("details = %s", e.Details)
+	}
+}

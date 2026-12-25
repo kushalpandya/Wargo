@@ -165,6 +165,11 @@ func (s *Service) Logs(ctx context.Context, id string, tail int, follow, timesta
 	if err := s.c.call(ctx, http.MethodGet, "/containers/"+id+"/json", nil, &in); err != nil {
 		return nil, nil, err
 	}
+	return s.logsOf(ctx, &in, tail, follow, timestamps)
+}
+
+// logsOf is Logs for a container already inspected.
+func (s *Service) logsOf(ctx context.Context, in *inspect, tail int, follow, timestamps bool) (*LineReader, io.Closer, error) {
 	q := url.Values{"stdout": {"1"}, "stderr": {"1"}}
 	if tail >= 0 {
 		q.Set("tail", strconv.Itoa(tail))

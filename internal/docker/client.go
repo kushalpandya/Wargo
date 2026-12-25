@@ -24,6 +24,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -219,6 +220,57 @@ func readError(resp *http.Response) error {
 		msg = http.StatusText(resp.StatusCode)
 	}
 	return &APIError{Status: resp.StatusCode, Message: msg}
+}
+
+// Running is a running container's name, image and first IP address.
+type Running struct {
+	Name, Image, IP string
+}
+
+// RunningContainers lists the running containers with an address Wargo
+// can reach them at ("" for host or shared networking).
+func (c *Client) RunningContainers(ctx context.Context) ([]Running, error) {
+	var list []struct {
+		Names           []string `json:"Names"`
+		Image           string   `json:"Image"`
+		NetworkSettings struct {
+			Networks map[string]struct {
+				IPAddress string `json:"IPAddress"`
+			} `json:"Networks"`
+		} `json:"NetworkSettings"`
+	}
+	if err := c.call(ctx, http.MethodGet, "/containers/json", nil, &list); err != nil {
+		return nil, err
+	}
+	out := make([]Running, 0, len(list))
+	for _, l := range list {
+		r := Running{Image: l.Image}
+		if len(l.Names) > 0 {
+			r.Name = strings.TrimPrefix(l.Names[0], "/")
+		}
+		keys := make([]string, 0, len(l.NetworkSettings.Networks))
+		for k := range l.NetworkSettings.Networks {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if ip := l.NetworkSettings.Networks[k].IPAddress; ip != "" {
+				r.IP = ip
+				break
+			}
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+// Restart restarts container id, letting Docker wait its configured stop
+// timeout before killing it.
+func (c *Client) Restart(ctx context.Context, id string) error {
+	if !ValidRef(id) {
+		return fmt.Errorf("docker: invalid container reference %q", id)
+	}
+	return c.call(ctx, http.MethodPost, "/containers/"+id+"/restart", nil, nil)
 }
 
 // call sends in (JSON-encoded when non-nil) and decodes the answer into

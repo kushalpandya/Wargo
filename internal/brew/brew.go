@@ -148,6 +148,7 @@ func New(d *server.Deps) *Service {
 	}
 	s.recoverInterrupted(ctx)
 	d.Hub.Sticky("brew")
+	s.useWarden(d.Warden)
 	return s
 }
 

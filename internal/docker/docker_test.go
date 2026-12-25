@@ -3,6 +3,7 @@
 package docker
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -213,6 +214,11 @@ type fakeContainer struct {
 	exitCode        int
 	inspect         map[string]any
 	inspects        int // health reports served
+	// health, healthLog and startedAt, when set, are reported in State.
+	health    string
+	healthLog []map[string]any
+	startedAt string
+	restarts  int
 }
 
 type fakeDocker struct {
@@ -231,6 +237,9 @@ type fakeDocker struct {
 	repoDigests  []string
 	remoteDigest string
 	registryFail bool
+	// files are served by the archive API, by path; "-> target" is a
+	// symlink.
+	files map[string]string
 }
 
 func (f *fakeDocker) find(ref string) *fakeContainer {
@@ -253,6 +262,12 @@ func (f *fakeDocker) inspectOf(c *fakeContainer) map[string]any {
 		status = "running"
 	}
 	st := map[string]any{"Status": status, "Running": c.running, "ExitCode": c.exitCode}
+	if c.health != "" {
+		st["Health"] = map[string]any{"Status": c.health, "FailingStreak": 3, "Log": c.healthLog}
+	}
+	if c.startedAt != "" {
+		st["StartedAt"] = c.startedAt
+	}
 	if c.running && c.image == f.newImageID && len(f.newHealth) > 0 {
 		st["Health"] = map[string]any{"Status": f.newHealth[min(c.inspects, len(f.newHealth)-1)]}
 		c.inspects++
@@ -317,6 +332,21 @@ func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == "GET" && action == "json":
 			json.NewEncoder(w).Encode(f.inspectOf(c))
+		case r.Method == "GET" && action == "archive":
+			p := r.URL.Query().Get("path")
+			body, ok := f.files[p]
+			if !ok {
+				notFound()
+				return
+			}
+			tw := tar.NewWriter(w)
+			h := &tar.Header{Name: filepath.Base(p), Typeflag: tar.TypeReg, Size: int64(len(body)), Mode: 0o644}
+			if target, ok := strings.CutPrefix(body, "-> "); ok {
+				h.Typeflag, h.Linkname, h.Size, body = tar.TypeSymlink, target, 0, ""
+			}
+			tw.WriteHeader(h)
+			tw.Write([]byte(body))
+			tw.Close()
 		case r.Method == "POST" && action == "rename":
 			n := r.URL.Query().Get("name")
 			if o := f.find(n); o != nil && o != c {
@@ -327,6 +357,11 @@ func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(204)
 		case r.Method == "POST" && action == "stop":
 			c.running = false
+			w.WriteHeader(204)
+		case r.Method == "POST" && action == "restart":
+			c.running = true
+			c.restarts++
+			c.health = ""
 			w.WriteHeader(204)
 		case r.Method == "POST" && action == "start":
 			if f.failStart && c.image == f.newImageID {

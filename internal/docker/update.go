@@ -144,7 +144,7 @@ var composeNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
 // can be used to run `docker compose` for it. Image labels are inherited
 // by containers, so a malicious image could otherwise point Wargo at a
 // compose file of its choosing (e.g. one it wrote into a bind mount) and
-// have the update start arbitrary — even privileged — containers. Compose
+// have the update start arbitrary (even privileged) containers. Compose
 // always overwrites these labels with the real values when it creates a
 // container, so values equal to the image's are not trusted. Names must
 // also look like compose names (no leading '-', which docker would parse
@@ -419,7 +419,9 @@ func (s *Service) composeUpdate(ctx context.Context, job *jobs.Job, dir, project
 	return nil
 }
 
-// pull pulls ref and streams progress into job.
+// pull pulls ref and streams progress into job (nil for none). Docker
+// answers 200 and reports a failed pull inside the stream, so the stream
+// is always read to the end.
 func (s *Service) pull(ctx context.Context, job *jobs.Job, ref string) error {
 	body, err := s.c.stream(ctx, http.MethodPost, "/images/create?fromImage="+url.QueryEscape(ref), nil)
 	if err != nil {
@@ -449,6 +451,9 @@ func (s *Service) pull(ctx context.Context, job *jobs.Job, ref string) error {
 		}
 		if m.Error != "" {
 			return errors.New(m.Error)
+		}
+		if job == nil {
+			continue
 		}
 		switch m.Status {
 		case "Downloading":
@@ -524,8 +529,7 @@ func (s *Service) UpdateRecreate(ctx context.Context, job *jobs.Job, id string) 
 	if l, err := s.List(ctx, true); err == nil {
 		name := strings.TrimPrefix(old.Name, "/")
 		for _, c := range l {
-			m := strings.TrimPrefix(c.NetworkMode, "container:")
-			if c.NetworkMode == m || (m != old.ID && m != name && !(len(m) >= 12 && strings.HasPrefix(old.ID, m))) {
+			if !sharesNetwork(c, old.ID, name) {
 				continue
 			}
 			if s.selfID != "" && c.FullID == s.selfID {

@@ -20,17 +20,23 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kushalpandya/wargo/internal/approvals"
 	"github.com/kushalpandya/wargo/internal/audit"
 	"github.com/kushalpandya/wargo/internal/auth"
 	"github.com/kushalpandya/wargo/internal/config"
+	"github.com/kushalpandya/wargo/internal/docker"
 	"github.com/kushalpandya/wargo/internal/elevate"
 	"github.com/kushalpandya/wargo/internal/events"
 	"github.com/kushalpandya/wargo/internal/host"
 	"github.com/kushalpandya/wargo/internal/httpx"
 	"github.com/kushalpandya/wargo/internal/jobs"
 	"github.com/kushalpandya/wargo/internal/metrics"
+	"github.com/kushalpandya/wargo/internal/netwatch"
 	"github.com/kushalpandya/wargo/internal/notify"
+	"github.com/kushalpandya/wargo/internal/secwatch"
 	"github.com/kushalpandya/wargo/internal/store"
+	"github.com/kushalpandya/wargo/internal/warden"
+	"github.com/kushalpandya/wargo/internal/watchdog"
 	"github.com/kushalpandya/wargo/web"
 )
 
@@ -76,6 +82,12 @@ type Deps struct {
 	// Notify takes occurrences from features for the notifications panel
 	// and push. It is ready before any feature constructor runs.
 	Notify *notify.Center
+	// Approvals is where features that ask the owner first (MCP agents,
+	// Warden) add their requests, served on one approval API.
+	Approvals *approvals.Registry
+	// Warden takes fixes from features (see internal/warden); features
+	// call Offer for the areas they can look after on this host.
+	Warden *warden.Engine
 }
 
 // Feature constructs a service from shared deps.
@@ -107,7 +119,8 @@ func New(cfg config.Config) (*Server, error) {
 	hub.OriginPatterns = au.OriginPatterns()
 	d := &Deps{
 		Cfg: cfg, Store: st, Hub: hub, Jobs: jobs.NewManager(hub), Audit: al, Proxy: proxy, Auth: au,
-		Elevate: elevate.New(al, proxy, auth.NewThrottle(), "").WithStore(st).WithTempDir(filepath.Join(cfg.DataDir, "tmp")),
+		Elevate:   elevate.New(al, proxy, auth.NewThrottle(), "").WithStore(st).WithTempDir(filepath.Join(cfg.DataDir, "tmp")),
+		Approvals: approvals.New(),
 	}
 	if host.Container() {
 		d.Elevate.WithHostAuth(au)
@@ -118,6 +131,11 @@ func New(cfg config.Config) (*Server, error) {
 		return nil, err
 	}
 	d.Notify.Audit = al
+	if d.Warden, err = warden.New(warden.Deps{Store: st, Audit: al, Hub: hub, Notify: d.Notify, Approvals: d.Approvals}); err != nil {
+		d.Notify.Close()
+		st.Close()
+		return nil, err
+	}
 	s := &Server{deps: d}
 
 	public := http.NewServeMux()
@@ -128,12 +146,45 @@ func New(cfg config.Config) (*Server, error) {
 	al.Register(private)
 	d.Elevate.Register(private)
 	d.Notify.Register(private)
+	d.Approvals.Register(private)
+	d.Warden.Register(private)
+	s.runners = append(s.runners, d.Warden)
+	s.capable = append(s.capable, d.Warden)
 
 	mc := metrics.NewCollector(hub, cfg.Metrics.Interval.Duration, cfg.Metrics.History.Duration)
-	mc.ReportDisks = d.Notify.ReportDisks
+	mc.ReportDisks = func(ctx context.Context, list []notify.Disk) {
+		d.Notify.ReportDisks(ctx, list)
+		d.Warden.ReportDisks(ctx, list)
+	}
 	mc.Register(private)
 	s.runners = append(s.runners, mc)
 	s.capable = append(s.capable, mc)
+
+	// Warden's network area.
+	dc := docker.Shared(cfg.Docker.Socket)
+	if nw := netwatch.New(netwatch.Deps{
+		Warden: d.Warden, Store: st, Audit: al, Elevate: d.Elevate,
+		PublicIP: func(ctx context.Context) string { return mc.PublicIP(ctx).IP },
+		Containers: func(ctx context.Context) ([]netwatch.VPNContainer, error) {
+			if cfg.Docker.Socket == "" {
+				return nil, nil
+			}
+			list, err := dc.RunningContainers(ctx)
+			out := make([]netwatch.VPNContainer, 0, len(list))
+			for _, c := range list {
+				out = append(out, netwatch.VPNContainer{Name: c.Name, Image: c.Image, Addr: c.IP})
+			}
+			return out, err
+		},
+	}); nw != nil {
+		nw.Register(private)
+		s.runners = append(s.runners, nw)
+	}
+	// Warden's security area (the host half; containers are checked in
+	// internal/docker).
+	if sw := secwatch.New(d.Warden); sw != nil {
+		s.runners = append(s.runners, sw)
+	}
 
 	mounts := map[string]http.Handler{}
 	var apiUsers []APIUser
@@ -290,6 +341,7 @@ func (s *Server) Run(ctx context.Context) error {
 	al.Write(nil, audit.Event{Action: "wargo.start", Target: Version, Details: s.startDetails()})
 	errc := make(chan error, 1)
 	go func() { errc <- s.http.Serve(ln) }()
+	go watchdog.Run(ctx, s.watchdogConfig(ln.Addr()))
 	select {
 	case <-ctx.Done():
 		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -309,6 +361,62 @@ func (s *Server) Run(ctx context.Context) error {
 		al.Write(nil, audit.Event{Action: "wargo.stop", Target: Version, Err: err, Duration: time.Since(started)})
 		return err
 	}
+}
+
+// watchdogConfig checks Wargo answers through its whole handler chain
+// and its database works. On macOS a hang of three minutes, while Warden
+// is on, ends the process so launchd starts it again.
+func (s *Server) watchdogConfig(addr net.Addr) watchdog.Config {
+	url := "http://" + loopback(addr) + "/api/auth/state"
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	c := watchdog.Config{
+		Every: time.Minute, StallAfter: 3 * time.Minute,
+		Check: func(ctx context.Context) error {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+			if err != nil {
+				return err
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				return err
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return fmt.Errorf("status %s", resp.Status)
+			}
+			return s.deps.Store.DB.PingContext(ctx)
+		},
+	}
+	if runtime.GOOS == "darwin" && !host.Container() {
+		c.Stall = func(err error) {
+			if !s.deps.Warden.Settings().Enabled {
+				return
+			}
+			done := make(chan struct{})
+			go func() {
+				s.deps.Warden.Record(audit.Event{Action: "warden.watchdog", Target: "Wargo",
+					Result: "restarting: it stopped answering", Err: fmt.Errorf("%w: %v", watchdog.ErrStalled, err)})
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+			}
+			slog.Error("watchdog: Wargo stopped answering; exiting so launchd restarts it", "err", err)
+			os.Exit(1)
+		}
+	}
+	return c
+}
+
+// loopback is addr as a loopback address with its port.
+func loopback(addr net.Addr) string {
+	_, port, _ := net.SplitHostPort(addr.String())
+	host := "127.0.0.1"
+	if a, ok := addr.(*net.TCPAddr); ok && a.IP != nil && !a.IP.IsUnspecified() {
+		host = a.IP.String()
+	}
+	return net.JoinHostPort(host, port)
 }
 
 // startDetails describes this instance for the wargo.start entry, so a

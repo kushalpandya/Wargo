@@ -1,20 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { memo, useState, type ReactNode } from "react";
+import { memo, useId, useState, type ReactNode } from "react";
 import { Link } from "react-router";
-import { useQuery, type UseQueryResult } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import {
   ArrowDownToLine,
   Beer,
   Boxes,
   CheckCircle2,
+  ChevronDown,
   CircleAlert,
   Clapperboard,
   FilePen,
   FilePlus2,
   FileX2,
   FolderInput,
+  Hourglass,
   Music,
   PackageCheck,
+  ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Tv,
 } from "lucide-react";
@@ -28,9 +32,13 @@ import { useTorrents } from "@/features/torrents/api";
 import { mediaThumb, useMediaActivity, type MediaItem } from "@/features/media/api";
 import { addedDetail, groupWatched, mediaEpisode, mediaLabel, newestFirst, providerName, type Watched } from "@/features/media/labels";
 import type { AuditEntry } from "@/features/system/Audit";
+import { useWardenFindings, wardenFindingsKey, type Finding, type Severity } from "@/features/warden/api";
+import { safeLocalPath } from "@/lib/url";
+import { useTopic } from "@/lib/ws";
 
 /*
- * Home's Activity card: recent history (media servers, installed updates, downloads, files), from data Wargo already has.
+ * Home's Activity card: what Warden found and did, then recent history (media servers, installed updates, downloads,
+ * files), from data Wargo already has.
  * Live activity and problems live in the notifications panel.
  * It reuses the queries (and caches) of the pages it summarises, polled
  * gently (1 to 5 minutes), and adds no background work on the server.
@@ -130,6 +138,17 @@ const ProviderTag = ({ id }: { id: string }) => (
   <span className="ml-1.5 rounded border border-border px-1 text-2xs font-medium text-subtle">{providerName(id)}</span>
 );
 
+type RowTone = "crit" | "warn" | "ok" | "muted";
+const toneText: Record<RowTone, string> = { crit: "text-crit", warn: "text-warn", ok: "text-ok", muted: "text-subtle" };
+
+function RowIcon({ tone, children }: { tone?: RowTone; children: ReactNode }) {
+  return (
+    <span className={cn("mt-0.5 shrink-0 [&_svg]:size-4", toneText[tone ?? "muted"])} aria-hidden="true">
+      {children}
+    </span>
+  );
+}
+
 function Row({
   to,
   href,
@@ -143,7 +162,7 @@ function Row({
   to?: string;
   href?: string;
   icon?: ReactNode;
-  tone?: "crit" | "warn" | "ok" | "muted";
+  tone?: RowTone;
   title: ReactNode;
   detail?: ReactNode;
   aside?: ReactNode;
@@ -152,17 +171,7 @@ function Row({
   return (
     <li>
       <Target to={to} href={href} className={cn(rowClass, (to || href) && linkClass)}>
-        {icon && (
-          <span
-            className={cn(
-              "mt-0.5 shrink-0 [&_svg]:size-4",
-              tone === "crit" ? "text-crit" : tone === "warn" ? "text-warn" : tone === "ok" ? "text-ok" : "text-subtle",
-            )}
-            aria-hidden="true"
-          >
-            {icon}
-          </span>
-        )}
+        {icon && <RowIcon tone={tone}>{icon}</RowIcon>}
         <span className="min-w-0 flex-1">
           <span className="block truncate text-ui text-fg">
             {title}
@@ -227,9 +236,87 @@ function watchedDetail({ item: h, episodes }: Watched) {
   return [what, h.user ? `watched by ${h.user}` : "watched"].filter(Boolean).join(" · ");
 }
 
+const severityTone: Record<Severity, RowTone> = { critical: "crit", high: "crit", medium: "warn", low: "muted", info: "muted" };
+const severityText: Record<Severity, string> = { critical: "Critical", high: "High", medium: "Medium", low: "Low", info: "Info" };
+
+/** One open finding: its title, and on demand what it means and what to do about it. */
+function FindingRow({ f }: { f: Finding }) {
+  const [open, setOpen] = useState(false);
+  const tone = severityTone[f.severity] ?? "muted";
+  const id = useId();
+  const link = safeLocalPath(f.link);
+  return (
+    <li>
+      <button type="button" aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)} className={cn(rowClass, linkClass, "w-full text-left")}>
+        <RowIcon tone={tone}>{f.area === "security" ? <ShieldAlert /> : <CircleAlert />}</RowIcon>
+        <span className="min-w-0 flex-1">
+          <span className={cn("block text-ui text-fg", !open && "truncate")}>{f.title}</span>
+          <span className="block truncate text-xs text-muted">
+            <span className={cn("font-medium", tone === "muted" ? "text-muted" : toneText[tone])}>{severityText[f.severity] ?? f.severity}</span>
+            {" · "}
+            {f.target} · since {ago(f.since)}
+          </span>
+        </span>
+        <ChevronDown className={cn("mt-1 size-3.5 shrink-0 text-subtle transition-transform", open && "rotate-180")} aria-hidden="true" />
+      </button>
+      {open && (
+        <div id={id} className="space-y-2 px-3 pb-2 pl-9 text-xs text-muted">
+          {f.body && <p className="[overflow-wrap:anywhere]">{f.body}</p>}
+          {f.fix && (
+            <p className="rounded-md bg-surface-3/60 px-2.5 py-1.5 text-fg [overflow-wrap:anywhere]">
+              <span className="font-medium">What to do: </span>
+              {f.fix}
+            </p>
+          )}
+          {link && (
+            <Link to={link} className="inline-flex min-h-6 items-center font-medium text-accent hover:underline">
+              Open
+            </Link>
+          )}
+        </div>
+      )}
+    </li>
+  );
+}
+
+/** Warden's approval entries as sentences (their target is what was asked). */
+const approvalText: Record<string, string> = {
+  "warden.approval.requested": "Asked for your approval",
+  "warden.approval.approved": "You approved",
+  "warden.approval.denied": "You declined",
+  "warden.approval.expired": "Approval request expired",
+};
+
+const wardenAudit = "/system/audit?source=warden";
+const wardenLogKey = ["audit", "warden"] as const;
+
+/** A Warden entry (ok or error) as a feed row: what it did, what to, and where to read more. */
+function doneRow(e: AuditEntry): { title: string; detail: string; to: string; icon: ReactNode; tone: RowTone } {
+  const d = e.details as { id?: unknown; result?: unknown } | null | undefined;
+  const ok = e.result === "ok";
+  const asking = e.action === "warden.approval.requested";
+  const title = approvalText[e.action] ?? (!ok ? e.result.charAt(0).toUpperCase() + e.result.slice(1) : typeof d?.result === "string" ? d.result : e.action);
+  // A request opens its own approval page, decided or not.
+  const to = asking && typeof d?.id === "string" ? `/approve/${encodeURIComponent(d.id)}` : wardenAudit;
+  if (!ok) return { title, detail: e.target, to, icon: <CircleAlert />, tone: "crit" };
+  return asking ? { title, detail: e.target, to, icon: <Hourglass />, tone: "warn" } : { title, detail: e.target, to, icon: <CheckCircle2 />, tone: "ok" };
+}
+
+/** Findings shown before "Show all": the most severe. */
+const FINDINGS_SHOWN = 5;
+
+/** What Warden did (fixes, cleanups, approvals), not its notes: open findings already cover those. */
+function wardenDone(entries: AuditEntry[]) {
+  const weekAgo = Date.now() - 7 * 86_400_000;
+  return entries.filter((e) => (e.result === "ok" || e.result.startsWith("error")) && new Date(e.ts).getTime() > weekAgo).slice(0, 5);
+}
+
 export const Feed = memo(function Feed() {
   const { data: caps } = useCapabilities();
   const torrentsOn = !!caps?.transmission?.available;
+  const wardenOn = !!caps?.warden?.enabled;
+  const [allFindings, setAllFindings] = useState(false);
+  const qc = useQueryClient();
   const mediaOn = !!caps?.media?.available;
 
   const torrents = useTorrents({ enabled: torrentsOn, refetchInterval: 60_000 });
@@ -245,6 +332,20 @@ export const Feed = memo(function Feed() {
     queryFn: () => api.get<AuditEntry[]>(`/api/audit?${new URLSearchParams([...UPDATE_ACTIONS.map((a) => ["action", a]), ["limit", "20"]])}`),
     refetchInterval: 60_000,
   });
+  const findings = useWardenFindings(wardenOn);
+  const wardenLog = useQuery({
+    queryKey: wardenLogKey,
+    queryFn: () => api.get<AuditEntry[]>(`/api/audit${qs({ source: "warden", limit: 40 })}`),
+    enabled: wardenOn,
+    refetchInterval: 5 * 60_000,
+  });
+  // One subscription refreshes both as Warden reports.
+  useTopic(wardenOn ? "warden" : null, () => {
+    qc.invalidateQueries({ queryKey: wardenFindingsKey });
+    qc.invalidateQueries({ queryKey: wardenLogKey });
+  });
+  const open = wardenOn ? (findings.data ?? []) : [];
+  const done = wardenOn ? wardenDone(wardenLog.data ?? []) : [];
   const list = torrents.data?.torrents ?? [];
   const twoDays = Date.now() / 1000 - 2 * 86400;
   const finished = list.filter((t) => t.percentDone >= 1 && t.addedDate > twoDays && t.error === 0).slice(0, 3);
@@ -262,6 +363,8 @@ export const Feed = memo(function Feed() {
   const linkOf = (item: MediaItem) => mediaData?.webUrls?.[item.provider];
 
   const sources: [string, UseQueryResult][] = [
+    // A disabled query keeps its last isError, so Warden counts only while it is on.
+    ...(wardenOn ? ([["Warden", findings], ["Warden", wardenLog]] as [string, UseQueryResult][]) : []),
     ["Updates", updateLog],
     ["Downloads", torrents],
     ["Recent files", files],
@@ -278,6 +381,8 @@ export const Feed = memo(function Feed() {
     else for (const id of new Set(Object.keys(mediaData?.errors ?? {}).map((k) => k.split(".")[0]))) failed.push(providerName(id));
   }
   const quiet =
+    !open.length &&
+    !done.length &&
     !finished.length &&
     !installed.length &&
     !hasMedia &&
@@ -307,6 +412,35 @@ export const Feed = memo(function Feed() {
           </div>
         ) : (
           <div className="flex flex-col gap-2.5 p-3">
+            {(open.length > 0 || done.length > 0) && (
+              <Section title="Warden" icon={<ShieldCheck />} tint="iris" to={wardenAudit}>
+                {open.length > 0 && (
+                  <SubSection title="Needs your attention">
+                    {(allFindings ? open : open.slice(0, FINDINGS_SHOWN)).map((f) => (
+                      <FindingRow key={f.key} f={f} />
+                    ))}
+                    {open.length > FINDINGS_SHOWN && (
+                      <li>
+                        <button
+                          type="button"
+                          onClick={() => setAllFindings(!allFindings)}
+                          className="inline-flex min-h-7 items-center px-3 text-xs font-medium text-accent hover:underline"
+                        >
+                          {allFindings ? "Show fewer" : `Show all ${open.length}`}
+                        </button>
+                      </li>
+                    )}
+                  </SubSection>
+                )}
+                {done.length > 0 && (
+                  <SubSection title="Recently done">
+                    {done.map((e) => (
+                      <Row key={e.id} {...doneRow(e)} aside={ago(e.ts)} />
+                    ))}
+                  </SubSection>
+                )}
+              </Section>
+            )}
             {hasMedia && (
               <Section title="Media" icon={<Clapperboard />} tint="butter">
                 {watched.length > 0 && (

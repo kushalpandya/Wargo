@@ -128,8 +128,8 @@ function Summary({ st, checking, stale, current, errors, total }: { st?: Updates
           ) : (
             <>
               Automatic checks are off (
-              <Link to="/settings/general" className="underline-offset-2 hover:underline">
-                Settings &gt; General &gt; Updates
+              <Link to="/settings/maintenance" className="underline-offset-2 hover:underline">
+                Settings &gt; Maintenance &gt; Updates
               </Link>
               ).
             </>

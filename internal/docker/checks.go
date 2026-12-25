@@ -227,7 +227,6 @@ func (s *Service) runCheck(ctx context.Context) error {
 	if s.checkInterval > 0 {
 		s.nextCheckAt = s.dueLocked().UnixMilli()
 	}
-	s.list = nil
 	p := s.snapshotLocked()
 	s.mu.Unlock()
 	s.save(p)
@@ -262,7 +261,6 @@ func (s *Service) markUpToDate(ref, imageID string) {
 	f := false
 	s.mu.Lock()
 	s.updates[ref+"|"+imageID] = UpdateCheck{Image: ref, UpdateAvailable: &f, CheckedAt: time.Now().UnixMilli()}
-	s.list = nil
 	p := s.snapshotLocked()
 	s.mu.Unlock()
 	s.save(p)
@@ -296,7 +294,6 @@ func (s *Service) recheckContainer(ctx context.Context, name string) {
 	cancel()
 	s.mu.Lock()
 	s.updates[c.Image+"|"+c.ImageID] = r
-	s.list = nil
 	p := s.snapshotLocked()
 	s.mu.Unlock()
 	s.save(p)

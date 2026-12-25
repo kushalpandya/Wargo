@@ -28,8 +28,8 @@ not in public issues.
   passkey.
 - The file manager stays inside the folders you allow.
 - Integration secrets are encrypted at rest and never sent to the browser.
-- AI agents are off by default, and anything risky they ask for waits for
-  your approval.
+- AI agents and Warden are off by default, and anything risky they ask for
+  waits for your approval.
 - Every change, sign-in and approval is written to the audit log.
 
 ## How Wargo runs
@@ -199,6 +199,225 @@ different:
 - Not available on macOS: OS updates, System Events, sensors and
   `wargo-privd`.
 
+## Warden
+
+Warden looks after your server when you are not watching: it restarts
+containers that stop working, cleans up disk space, reconnects the network
+after an outage, points out security settings worth fixing and tells you
+about problems it can't fix. It replaces tools like autoheal and does more.
+
+Warden is **off by default**. On its own it only does what Wargo's user can
+already do; anything that needs admin rights waits for your approval like
+any other admin action, with your password or a passkey. Volumes and Wargo's
+own container are never touched. Everything Warden does is written to the
+audit log, marked as Warden's, so you can always see what happened and why.
+
+### Turn it on
+
+Open **Settings > Maintenance** and switch on **Warden**. Each area then has
+its own switch, so you can leave out anything you'd rather do yourself:
+
+- **Containers**
+- **Processes**
+- **Disk cleanup**
+- **Network**
+- **Security**
+
+Only the areas your server has are shown (no Containers without Docker, for
+example).
+
+To leave one container alone, open it on the Containers page and turn off
+its **Warden** switch. Containers labelled `autoheal=false` are left alone
+too, so labels you set for autoheal keep working.
+
+### What Warden does on its own, and what it asks first
+
+Warden acts on its own only when the fix needs no admin rights and can be
+undone by running things again (a restart, removing a cached copy).
+Anything that needs admin rights, or that could stop work you started on
+purpose, waits for your approval.
+
+| Area | On its own | Asks you first | Only tells you |
+| --- | --- | --- | --- |
+| Containers | Restart a container whose health check fails or whose web page stops answering, then the containers sharing its network | | |
+| Processes | Restart a container piling up zombie processes; remind a host program to collect its own | Stop a process that keeps a core busy or uses half the memory for a long time | Processes stuck waiting on a disk; zombies a host program keeps leaving |
+| Disk cleanup | Remove Docker images no container uses, build caches, leftovers of Wargo's updates, AUR build files, old Homebrew versions | Clear the package manager's cache (pacman, apt, dnf, zypper, apk) | Unused Docker volumes; containers whose logs have no size limit |
+| Network | Reconnect, then restart the network service (after you allow it once) | | Outages; a VPN container sending traffic through your home address |
+| Security | | | No firewall; SSH settings; bursts of failed SSH logins; container ports open past the firewall; containers that can take over the server; known vulnerabilities in container images |
+
+Warden tries each fix a few times, waiting longer between tries. If a fix
+keeps failing it gives up and tells you, rather than restarting something
+over and over. That notice closes by itself once the problem stops
+coming back. If you deny a request, Warden doesn't ask for the same thing
+again for a week (a day if you leave it unanswered).
+
+### Containers
+
+When a container's health check fails, or its web page stops answering,
+Warden restarts it. Containers that share its network (for example a
+download client running through a VPN container with
+`network_mode: container:gluetun`) lose their network when it restarts, so
+Warden restarts them once it is healthy again. It does the same when you
+restart the container yourself, and for compose dependencies marked
+`restart: true`.
+
+Wargo's own container, containers being updated and paused containers are
+never touched. The `autoheal.stop.timeout` label sets how long Docker waits
+before stopping a container, as with autoheal.
+
+### Processes
+
+- **Zombie processes** can't be stopped; the program that started them has
+  to collect them. When a container piles them up, Warden restarts it and
+  suggests adding `init: true` to its compose file, which prevents it.
+- **Busy processes**: transcodes and backups use a whole core for hours on
+  purpose, so Warden never stops a process by itself. It asks you, and the
+  request expires after two hours.
+- **Stuck processes** waiting on a disk or network share can't be stopped by
+  anyone. Warden tells you, since the disk or share is usually the problem.
+
+### Disk cleanup
+
+Cleanup runs weekly, and soon after a disk passes 90% full. Nothing is
+removed in the first week after you turn on Warden's disk area, even if a
+disk is full, so turning Warden on never clears space right away.
+
+- **Docker images**: for each image, Warden keeps the versions your
+  containers use (running or stopped), one older version to roll back to,
+  and anything newer you pulled but haven't deployed. Images no container
+  uses are removed. Images you built or loaded yourself are kept while
+  they have a name, since there may be no copy to pull again.
+- **Package caches**: pacman keeps the installed version of each package and
+  one older one, and drops packages you uninstalled. Other package managers
+  clear their download cache. This needs admin rights, so Warden asks, and
+  only when it frees at least 200 MB.
+- **AUR build files** (pamac, yay, paru) and **Homebrew** (`brew cleanup`)
+  are cleared as your user, never during a build or an upgrade.
+- **Volumes are never removed**: one may hold a stopped project's data.
+  Warden lists the unused ones so you can decide.
+- Containers that keep logs without a size limit are listed with the
+  setting that fixes it.
+
+### Network
+
+Warden checks the connection every minute, step by step: the link, the
+router, the internet, then name lookups (DNS). When it fails, the outage
+records where it broke and how long it lasted.
+
+During an outage your approval can't reach the server, so network fixes are
+the one exception to asking each time: they need a one-time permission. On
+Linux, switch on **Allow Warden to fix the network** in the Warden card and
+approve it once. This installs a polkit rule that lets Wargo's user
+reconnect network devices and restart NetworkManager, systemd-networkd or
+systemd-resolved, and nothing else. In container mode the same switch allows
+Wargo to run exactly those commands on the host. Turn the switch off to
+remove the rule. On a Mac no permission is needed: Warden turns the
+connection that went down (Ethernet, Wi-Fi or an adapter) off and on, as
+you could in System Settings › Network. It comes back on by itself even if
+Wargo stops halfway. This works when Wargo runs as an administrator
+account, the usual setup, unless "Require an administrator password to
+access system-wide settings" is on in System Settings › Privacy & Security
+› Advanced.
+
+If you run Gluetun, Warden also checks every 10 minutes that its traffic
+leaves through the VPN, and tells you if it uses your home address instead.
+
+### Security
+
+Warden checks every half hour how open your server is, and only reports
+what it finds: changing a firewall or blocking addresses could lock you out,
+and then no approval could reach the server to undo it.
+
+- **Firewall**: whether ufw, firewalld, nftables or iptables is on (on a
+  Mac, the firewall in System Settings). None on is common behind a home
+  router, so this is low on the list; the suggested fix allows SSH before
+  turning a firewall on.
+- **Ports open past the firewall**: Docker writes its own firewall rules
+  ahead of ufw's and firewalld's, so a port a container publishes on every
+  address is open whatever the firewall says. Warden lists them with how to
+  publish them on `127.0.0.1` or your LAN address instead.
+- **SSH**, while an SSH server runs: signing in as root with a password,
+  or password sign-in for everyone. Warden reads the settings the way the
+  SSH server does, including files in `sshd_config.d`.
+- **Failed SSH logins**: twenty or more in an hour. Warden suggests turning
+  off passwords and installing fail2ban or CrowdSec, or reaching SSH over a
+  VPN; it never blocks anyone itself. The finding clears after a quiet day.
+- **Containers that can take over the server**: privileged containers, and
+  those with the Docker socket, the host's processes or the `SYS_ADMIN`
+  capability. Each is as good as root on the host. Containers on the host's
+  network are noted too.
+
+#### Known vulnerabilities
+
+In the Security area you can also pick a scanner for known vulnerabilities
+in your containers' images. It is **off by default**, because both send
+something outside your server:
+
+- **OSV.dev** reads the list of installed packages in Debian, Ubuntu and
+  Alpine images (nothing runs in your containers) and sends the package
+  names and versions to [OSV.dev](https://osv.dev), Google's open
+  vulnerability database. Other images are skipped.
+- **Trivy** runs the Trivy scanner (`aquasec/trivy`) in a container of its
+  own. It downloads its vulnerability database and each image from its
+  registry, and scans everything in it, including the libraries an app
+  bundles. It gets no access to Docker or your files, only a cache volume
+  of a few GB, which Warden removes when you pick another scanner. Images
+  you built yourself have no registry copy and are skipped.
+
+Each image is scanned once a day, and as soon as a new version runs. Warden
+reports only vulnerabilities with a fix released, since those are what
+updating removes, and says whether an update to the image is waiting. When
+none is, the image's maintainer hasn't rebuilt it yet.
+
+### Wargo itself
+
+When Wargo runs as a systemd service, systemd restarts it if it stops
+answering for two minutes. On a Mac, while Warden is on, Wargo restarts
+itself after three minutes without answering. In Docker, the container's
+health check reports it.
+
+### Approvals
+
+Fixes that need your approval appear in the bell (category **Warden
+approvals**), by push if you turned it on, and in the **Waiting for
+approval** list in Settings > General. The approval page shows what Warden
+found, exactly what it will run, and how much space it frees. If Wargo
+would normally ask for your password or a passkey, the page asks too.
+
+Requests expire after 12 hours (two for busy processes). Warden keeps at
+most 10 waiting at once, and shares the limit of 50 with AI agents. If Wargo
+restarts (an update does) before you answer, the request is closed and
+Warden asks again.
+
+### See what Warden did
+
+**Home** shows a Warden section in its Activity card: what Warden found and
+left to you, most severe first (open one to see what it means and what to
+do), then what it did in the last week. A finding stays until the check
+that raised it no longer finds it.
+
+Everything is in **System Monitor > Audit**: choose **Warden** in the source
+filter (**Open audit log** in the Warden card opens it that way). Each entry
+says what Warden found, what it ran, the result, and how much space a
+cleanup freed.
+
+Notifications come in three categories you can set in **Settings >
+General > Notifications**:
+
+- **Warden fixes**: in the app only, by default.
+- **Warden problems**: something Warden can't fix, or stopped trying to.
+  Low findings stay on Home without a notification, and security findings
+  notify only when they are high or critical.
+- **Warden approvals**: a fix waiting for you.
+
+### Moving from autoheal
+
+Turn on Warden with the Containers area, then stop and remove the autoheal
+container. Your `autoheal=false` and `autoheal.stop.timeout` labels keep
+working. Unlike autoheal, Warden also restarts containers sharing a
+restarted container's network, waits for a container to be healthy before
+that, and gives up instead of restarting a broken container forever.
+
 ## AI agents (MCP)
 
 AI agents can use a small set of Wargo tools over MCP. It is **off by
@@ -214,7 +433,7 @@ Sign-ins and sign-outs, account changes, every approved admin action and every
 change Wargo makes (process signals, container actions, file changes,
 terminal sessions, torrent actions, settings, upgrades) are logged with the
 time, address, browser, result and approval method. Agent actions are marked
-with the agent's name. Open it in System Monitor, Audit.
+with the agent's name, and Warden's as Warden's. Open it in System Monitor, Audit.
 
 Known patterns of passwords, tokens and API keys are replaced with
 `[redacted]` before anything is stored. Entries are kept for 180 days (at

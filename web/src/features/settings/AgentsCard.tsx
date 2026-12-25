@@ -19,7 +19,6 @@ import {
   levelLabel,
   levels,
   useAgents,
-  useApprovals,
   useMCPSettings,
   useRevokeAgent,
   useSaveMCPSettings,
@@ -29,6 +28,8 @@ import {
   type MCPSettings,
 } from "@/features/mcp/api";
 import { isNever, timeLeft } from "@/features/mcp/approval";
+import { useAllApprovals } from "@/features/approvals/api";
+import { useCapabilities } from "@/app/session";
 import { claudeCode, genericJSON, mcpURL, standingInstruction } from "@/features/mcp/snippets";
 import { enabledToggle } from "./save";
 import { BoxList, CodeBlock, SettingRow, SettingsList, StackedRow } from "./shared";
@@ -86,7 +87,6 @@ export function AgentsCard() {
         title="Agents (MCP)"
         icon={<BotMessageSquare />}
         tint="sky"
-        meta={v && !v.enabled ? "AI agents using Wargo's tools" : undefined}
         toggle={enabledToggle("Allow agents (MCP)", v, update, error)}
       />
       {error && !v ? (
@@ -120,10 +120,11 @@ export function AgentsCard() {
   );
 }
 
-/** Admin requests waiting for the owner, each opening its approval page. */
+/** Requests waiting for the owner (agents' and Warden's), each opening its approval page. */
 export function PendingCard() {
-  const on = !!useMCPSettings().data?.enabled;
-  const { data } = useApprovals(on);
+  const { data: caps } = useCapabilities();
+  const on = !!caps?.mcp?.enabled || !!caps?.warden?.enabled;
+  const { data } = useAllApprovals(on);
   const pending = (on && data?.filter((p) => p.state === "pending")) || [];
   const now = useNow(1000, pending.length > 0);
   if (!pending.length) return null;
@@ -135,14 +136,11 @@ export function PendingCard() {
           {pending.map((p) => (
             <li key={p.id} className="flex flex-col gap-2 px-3 py-2.5 sm:flex-row sm:items-center sm:gap-4">
               <div className="min-w-0 flex-1">
-                <div className="flex min-w-0 flex-wrap items-baseline gap-x-2">
-                  <span className="truncate text-sm font-medium">{p.agent.name}</span>
-                  <span className="num text-xs text-muted">{p.tool}</span>
-                </div>
+                <div className="truncate text-sm font-medium">{p.who}</div>
                 <div className="mt-0.5 text-xs text-muted [overflow-wrap:anywhere]">{p.summary}</div>
               </div>
               <div className="flex shrink-0 items-center gap-3">
-                <span className="num text-xs text-muted">{p.running ? "Running" : `${timeLeft(p.expires, now) ?? "Expired"} left`}</span>
+                <span className="num text-xs text-muted">{`${timeLeft(p.expires, now) ?? "Expired"} left`}</span>
                 <Button asChild size="sm" variant="primary">
                   <Link to={`/approve/${encodeURIComponent(p.id)}`}>Review</Link>
                 </Button>

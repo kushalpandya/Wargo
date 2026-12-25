@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Sheet } from "@/components/ui/dialog";
 import { Badge, EmptyState, ErrorNote, Field, Meter, Skeleton, StatusDot } from "@/components/ui/misc";
 import { containerTone, stateLabel } from "@/features/containers/util";
+import { ContainerWardenSwitch } from "@/features/warden/WardenCard";
 import { LogsView } from "./LogsView";
 import { ContainerIcon } from "./ContainerIcon";
 import { parseTime, PortLinks, splitImage } from "./util";
@@ -297,6 +298,7 @@ export function ContainerSheet({
                     <NetworkIcon className="size-3.5" /> via {c.networkContainer}
                   </span>
                 )}
+                {!c.self && <ContainerWardenSwitch name={c.name} />}
               </>
             )}
           </div>

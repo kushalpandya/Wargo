@@ -4,9 +4,10 @@ package sysevents
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -24,31 +25,22 @@ const maxJournal = 20000
 // system messages when in the systemd-journal, adm or wheel group; in
 // container mode it runs on the host as root.
 func readJournal(ctx context.Context, since time.Time, warnings bool) ([]raw, SourceStatus) {
-	if _, err := host.LookPath("journalctl"); err != nil {
-		return nil, SourceStatus{Note: "This host has no systemd journal (journalctl not found)."}
-	}
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
 	prio := "0..3"
 	if warnings {
 		prio = "0..4"
 	}
-	cmd := host.Command(ctx, "journalctl", "--no-pager", "--quiet", "--reverse",
+	var list []raw
+	msg, werr, err := journal.Run(ctx, []string{"--no-pager", "--quiet", "--reverse",
 		"--output=json", "--output-fields=MESSAGE,PRIORITY,SYSLOG_IDENTIFIER,_SYSTEMD_UNIT,_TRANSPORT,_COMM",
-		"--since=@"+strconv.FormatInt(since.Unix(), 10), "--priority="+prio, "--lines="+strconv.Itoa(maxJournal))
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, SourceStatus{Note: err.Error()}
-	}
-	if err := cmd.Start(); err != nil {
+		"--since=@" + strconv.FormatInt(since.Unix(), 10), "--priority=" + prio, "--lines=" + strconv.Itoa(maxJournal)},
+		func(r io.Reader) { list = parseJournal(r) })
+	switch {
+	case errors.Is(err, journal.ErrMissing):
+		return nil, SourceStatus{Note: "This host has no systemd journal (journalctl not found)."}
+	case err != nil:
 		return nil, SourceStatus{Note: "Could not run journalctl: " + err.Error()}
 	}
-	list := parseJournal(out)
-	werr := cmd.Wait()
 	st := SourceStatus{Available: true}
-	msg := stderr.String()
 	if note := journal.AccessNote(msg, host.AdminName(), journal.Limited()); note != "" {
 		st.Note = note
 	} else if werr != nil && len(list) == 0 {
@@ -57,7 +49,7 @@ func readJournal(ctx context.Context, since time.Time, warnings bool) ([]raw, So
 	return list, st
 }
 
-func parseJournal(r interface{ Read([]byte) (int, error) }) []raw {
+func parseJournal(r io.Reader) []raw {
 	var list []raw
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64<<10), 4<<20)

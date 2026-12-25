@@ -142,7 +142,7 @@ func (l *Log) handleList(w http.ResponseWriter, r *http.Request) error {
 	case "":
 	case SourceUser:
 		where = append(where, `COALESCE(source, CASE WHEN ip = 'local' THEN 'system' ELSE 'user' END) = 'user'`)
-	case SourceSystem, SourceJob, SourceAgent:
+	case SourceSystem, SourceJob, SourceAgent, SourceWarden:
 		where = append(where, `source = ?`)
 		args = append(args, src)
 	default:

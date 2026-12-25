@@ -52,6 +52,11 @@ with `demo` / `demo`.
   previews and a code editor.
 - **Terminal:** real shells in your browser, in tabs, including root and
   container shells.
+- **[Warden](docs/SECURITY.md#warden):** restarts containers that stop
+  working, cleans up old images and package caches, reconnects the network
+  after outages, points out security settings worth fixing and known
+  vulnerabilities in your containers, and lists on Home what it can't fix.
+  Anything that needs admin rights waits for your approval. Off by default.
 
 ### Your media and downloads
 
@@ -156,7 +161,7 @@ Read more in [SECURITY.md](docs/SECURITY.md).
 | --- | --- |
 | [Install](docs/INSTALL.md) | Native, Docker and macOS installs, HTTPS access, configuration |
 | [Docker](docs/DOCKER.md) | Running Wargo as a container and what that gives it |
-| [Security](docs/SECURITY.md) | How Wargo signs you in, handles root and protects your data |
+| [Security](docs/SECURITY.md) | How Wargo signs you in, handles root and protects your data, and [Warden](docs/SECURITY.md#warden), its self-healing |
 | [AI agents](docs/MCP.md) | Connecting MCP clients, permission levels and approvals |
 | [Contributing](CONTRIBUTING.md) | Building Wargo, running tests and sending changes |
 

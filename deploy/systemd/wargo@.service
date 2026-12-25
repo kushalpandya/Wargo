@@ -18,7 +18,11 @@ After=network-online.target docker.service
 Wants=network-online.target
 
 [Service]
-Type=simple
+# Wargo tells systemd when it is ready and keeps pinging the watchdog
+# while it answers requests; if it hangs, systemd restarts it.
+Type=notify
+NotifyAccess=main
+WatchdogSec=2min
 User=%i
 ExecStart=/usr/local/bin/wargo serve -config /etc/wargo/config.toml
 Restart=on-failure
