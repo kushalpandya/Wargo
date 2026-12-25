@@ -24,7 +24,7 @@ const Updates = lazy(() => import("@/features/updates/Updates"));
 const Torrents = lazy(() => import("@/features/torrents/Torrents"));
 const Settings = lazy(() => import("@/features/settings/Settings"));
 const About = lazy(() => import("@/features/about/About"));
-const Approve = lazy(() => import("@/features/mcp/Approve"));
+const Approve = lazy(() => import("@/features/approvals/Approve"));
 
 /** Errors thrown while rendering a route outside the app shell. */
 function RouteError() {

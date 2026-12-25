@@ -519,6 +519,9 @@ func (s *Service) syncProblems(ctx context.Context) {
 	s.synced = true
 	s.mu.Unlock()
 	s.watch.sync(ctx, l, baseline)
+	if s.heal != nil {
+		go s.heal.catchUp(context.WithoutCancel(ctx))
+	}
 }
 
 // reportStartupUpdates tells notifications which containers had an update

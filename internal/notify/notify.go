@@ -40,13 +40,27 @@ const (
 	DiskFull           Category = "disk.full"
 	// AgentApproval: an agent asks the owner to approve an admin action.
 	AgentApproval Category = "agent.approval"
+	// WardenFixed: Warden fixed or cleaned up something on its own (a
+	// plain record, like download.finished).
+	WardenFixed Category = "warden.fixed"
+	// WardenProblem: something Warden found and could not fix (it gave
+	// up, or there is nothing safe to do). Resolves when it is over.
+	WardenProblem Category = "warden.problem"
+	// WardenApproval: Warden asks the owner to approve a fix that needs
+	// admin rights.
+	WardenApproval Category = "warden.approval"
 )
 
 // Categories lists every category in settings order.
 var Categories = []Category{
 	DownloadStarted, DownloadFinished, StreamStarted, ContainerUnhealthy,
 	ContainerFailed, UpdatesFound, DownloadError, DiskFull, AgentApproval,
+	WardenFixed, WardenProblem, WardenApproval,
 }
+
+// record reports whether cat is a plain record: each occurrence is its
+// own item, never resolved, kept within the retention limits.
+func (c Category) record() bool { return c == DownloadFinished || c == WardenFixed }
 
 func (c Category) valid() bool {
 	for _, k := range Categories {
@@ -178,9 +192,18 @@ func New(st *store.Store, hub *events.Hub, idleCutoff func(now time.Time) time.T
 func defaults() map[Category]Mode {
 	m := make(map[Category]Mode, len(Categories))
 	for _, k := range Categories {
-		m[k] = ModePush
+		m[k] = defaultMode(k)
 	}
 	return m
+}
+
+// defaultMode is cat's mode until the owner changes it: push, except
+// Warden's routine fixes, which only show in the panel.
+func defaultMode(cat Category) Mode {
+	if cat == WardenFixed {
+		return ModeApp
+	}
+	return ModePush
 }
 
 // Mode returns the setting for cat (push for an unknown category).
@@ -194,7 +217,7 @@ func (c *Center) modeLocked(cat Category) Mode {
 	if m, ok := c.settings[cat]; ok {
 		return m
 	}
-	return ModePush
+	return defaultMode(cat)
 }
 
 // Settings returns a copy of every category's mode.

@@ -19,6 +19,7 @@ import (
 
 	"github.com/kushalpandya/wargo/internal/dashicons"
 	"github.com/kushalpandya/wargo/internal/netx"
+	"github.com/kushalpandya/wargo/internal/warden"
 )
 
 // Probe is Wargo's own reachability check for a container that doesn't
@@ -220,16 +221,23 @@ func (p *prober) sync(list []Container) []string {
 	return due
 }
 
-// record stores a check result and returns whether the reported status changed.
+// record stores a check result and returns whether the reported status
+// changed.
 func (p *prober) record(id string, r Probe) bool {
+	changed, _ := p.recordFrom(id, r)
+	return changed
+}
+
+// recordFrom is record, also returning the status reported before ("" for
+// none yet).
+func (p *prober) recordFrom(id string, r Probe) (changed bool, prev string) {
 	now := p.now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	st := p.states[id]
 	if st == nil {
-		return false
+		return false, ""
 	}
-	prev := ""
 	if st.res != nil {
 		prev = st.res.Status
 	}
@@ -242,12 +250,12 @@ func (p *prober) record(id string, r Probe) bool {
 		if st.fails < 2 {
 			// One failure may be a blip: keep the previous result and retry soon.
 			st.next = now.Add(probeRetry)
-			return false
+			return false, prev
 		}
 		st.res = &r
 		st.next = now.Add(probeInterval)
 	}
-	return prev != st.res.Status
+	return prev != st.res.Status, prev
 }
 
 const probesKey = "docker.probes"
@@ -308,7 +316,8 @@ func (s *Service) probeLoop(ctx context.Context) {
 		p.mu.Lock()
 		idle := p.now().Sub(p.lastViewed) > probeIdleAfter
 		p.mu.Unlock()
-		if idle && s.hub.Subscribers(TopicList) == 0 {
+		// Warden watches UIs whether or not anyone is looking.
+		if idle && s.hub.Subscribers(TopicList) == 0 && (s.heal == nil || !s.heal.w.On(warden.AreaContainers)) {
 			continue
 		}
 		list, err := s.List(ctx, false)
@@ -341,10 +350,11 @@ func (s *Service) probeLoop(ctx context.Context) {
 				defer wg.Done()
 				defer func() { <-sem }()
 				r := p.check(ctx, addr, port)
-				if p.record(id, r) {
+				if ch, prev := p.recordFrom(id, r); ch {
 					mu.Lock()
 					changed = true
 					mu.Unlock()
+					s.probeChanged(ctx, list, id, prev, r)
 				}
 			}()
 		}
@@ -353,8 +363,27 @@ func (s *Service) probeLoop(ctx context.Context) {
 			p.save(ctx, s.st.Set)
 		}
 		if changed {
-			s.invalidate()
 			s.publishList(ctx)
 		}
+	}
+}
+
+// probeChanged tells Warden when a container's web UI that answered
+// stops answering, and when it answers again.
+func (s *Service) probeChanged(ctx context.Context, list []Container, id, prev string, r Probe) {
+	if s.heal == nil {
+		return
+	}
+	for _, c := range list {
+		if c.FullID != id || c.Self {
+			continue
+		}
+		switch {
+		case prev == "up" && r.Status == "down":
+			go s.heal.unresponsive(context.WithoutCancel(ctx), c.FullID, c.Name, r)
+		case prev == "down" && r.Status == "up":
+			s.heal.answering(ctx, c.Name)
+		}
+		return
 	}
 }

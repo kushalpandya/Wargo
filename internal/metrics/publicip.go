@@ -41,6 +41,10 @@ type publicIP struct {
 	urls   []string
 }
 
+// PublicIP returns the host's public address (cached; looked up when
+// stale).
+func (c *Collector) PublicIP(ctx context.Context) PublicIP { return c.publicIP.get(ctx) }
+
 // get returns the cached address, looking it up when stale. Concurrent
 // callers wait for one lookup.
 func (p *publicIP) get(ctx context.Context) PublicIP {

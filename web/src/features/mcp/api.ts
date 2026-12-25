@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
+import { approvalsKey as sharedApprovalsKey } from "@/features/approvals/api";
 import { useSettingsSave } from "@/features/settings/save";
 
 /** What an agent may do; each level includes the ones before it. */
@@ -59,7 +60,6 @@ export interface Approval {
 
 const settingsKey = ["mcp", "settings"] as const;
 const agentsKey = ["mcp", "agents"] as const;
-const approvalsKey = ["mcp", "approvals"] as const;
 
 export function useMCPSettings() {
   return useQuery({ queryKey: settingsKey, queryFn: () => api.get<MCPSettings>("/api/mcp/settings") });
@@ -101,34 +101,10 @@ export function useRevokeAgent() {
   return useMutation({
     mutationFn: (id: string) => api.del(`/api/mcp/agents/${encodeURIComponent(id)}`),
     // Revoking denies the agent's waiting requests too.
-    onSettled: () => Promise.all([qc.invalidateQueries({ queryKey: agentsKey }), qc.invalidateQueries({ queryKey: approvalsKey })]),
+    onSettled: () => Promise.all([qc.invalidateQueries({ queryKey: agentsKey }), qc.invalidateQueries({ queryKey: sharedApprovalsKey })]),
   });
 }
 
 export function invalidateAgents(qc: ReturnType<typeof useQueryClient>) {
   return qc.invalidateQueries({ queryKey: agentsKey });
-}
-
-export function useApprovals(enabled = true) {
-  return useQuery({ queryKey: approvalsKey, queryFn: () => api.get<Approval[]>("/api/mcp/approvals"), refetchInterval: 10_000, enabled });
-}
-
-export function useApproval(id: string) {
-  return useQuery({
-    queryKey: [...approvalsKey, id],
-    queryFn: () => api.get<Approval>(`/api/mcp/approvals/${encodeURIComponent(id)}`),
-    retry: false,
-    // Another tab or device may decide it; look again while it waits.
-    refetchInterval: (q) => (q.state.data?.state === "pending" ? 5_000 : false),
-  });
-}
-
-/** Approve or deny request id; the answer is the request as it now is. */
-export function useDecide(id: string) {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (decision: "approve" | "deny") => api.post<Approval>(`/api/mcp/approvals/${encodeURIComponent(id)}/${decision}`),
-    onSuccess: (p) => qc.setQueryData([...approvalsKey, id], p),
-    onSettled: () => qc.invalidateQueries({ queryKey: approvalsKey }),
-  });
 }

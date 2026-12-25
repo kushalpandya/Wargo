@@ -3,6 +3,7 @@
 package helper
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"os"
@@ -540,5 +541,78 @@ func TestFsWriteKeepsSetgid(t *testing.T) {
 	st, _ := os.Stat(f)
 	if st.Mode()&os.ModeSetgid == 0 || st.Mode().Perm() != 0o775 {
 		t.Fatalf("mode = %v", st.Mode())
+	}
+}
+
+func TestTrimPacman(t *testing.T) {
+	dir := t.TempDir()
+	cache, local := filepath.Join(dir, "pkg"), filepath.Join(dir, "local")
+	os.Mkdir(cache, 0o755)
+	os.MkdirAll(filepath.Join(local, "zstd-1.5.6-1"), 0o755)
+	for _, n := range []string{"zstd-1.5.6-1-x86_64.pkg.tar.zst", "zstd-1.5.5-1-x86_64.pkg.tar.zst", "gone-1.0-1-any.pkg.tar.zst", "gone-1.0-1-any.pkg.tar.zst.sig"} {
+		os.WriteFile(filepath.Join(cache, n), []byte("12345"), 0o644)
+	}
+	var out bytes.Buffer
+	if err := trimPacman(cache, local, &out); err != nil {
+		t.Fatal(err)
+	}
+	left, _ := os.ReadDir(cache)
+	var names []string
+	for _, e := range left {
+		names = append(names, e.Name())
+	}
+	if strings.Join(names, ",") != "zstd-1.5.5-1-x86_64.pkg.tar.zst,zstd-1.5.6-1-x86_64.pkg.tar.zst" {
+		t.Fatalf("left %v", names)
+	}
+	if !strings.Contains(out.String(), PacmanTrimMarker+"1 5\n") {
+		t.Fatalf("output %q", out.String())
+	}
+}
+
+func TestPolkitRuleAllowsOnlyNetworkActions(t *testing.T) {
+	r := polkitRule("kushal")
+	for _, want := range []string{PolkitMarker, `subject.user != "kushal"`, "network-control", "network1.reconfigure",
+		`action.lookup("verb") == "restart"`, "NetworkManager.service", "systemd-resolved.service"} {
+		if !strings.Contains(r, want) {
+			t.Errorf("rule lacks %q", want)
+		}
+	}
+	for _, bad := range []string{"manage-unit-files", "reboot", "power-off", `"start"`} {
+		if strings.Contains(r, bad) {
+			t.Errorf("rule allows %q", bad)
+		}
+	}
+	for _, u := range []string{"root", "a b", "x\"); polkit", ""} {
+		if err := polkitNetwork([]string{"install", u}); err == nil || !strings.Contains(err.Error(), "invalid user") {
+			t.Errorf("user %q: %v", u, err)
+		}
+	}
+}
+
+func TestRemovePolkitRuleOnlyOurs(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	os.WriteFile(filepath.Join(dir, "theirs"), []byte("polkit.addRule(...)"), 0o644)
+	os.Symlink("ours", filepath.Join(dir, "link"))
+	if err := writeReplace(root, "ours", []byte(polkitRule("kushal"))); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"theirs", "link"} {
+		if err := removePolkitRule(root, n); err == nil {
+			t.Errorf("removed %s", n)
+		}
+	}
+	if err := removePolkitRule(root, "ours"); err != nil {
+		t.Fatal(err)
+	}
+	if err := removePolkitRule(root, "ours"); err != nil {
+		t.Fatalf("missing rule: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "theirs")); err != nil {
+		t.Fatal(err)
 	}
 }

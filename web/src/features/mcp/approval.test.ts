@@ -18,6 +18,7 @@ test("timeLeft counts down in minutes and seconds", () => {
   assert.equal(timeLeft("2026-11-25T10:00:09.400Z", now), "0:10");
   assert.equal(timeLeft("2026-11-25T10:01:05Z", now), "1:05");
   assert.equal(timeLeft("2026-11-25T10:00:00Z", now), null);
+  assert.equal(timeLeft("2026-11-25T11:00:00Z", now), "1 h 00 min");
   assert.equal(timeLeft("2026-11-25T09:59:00Z", now), null);
 });
 
@@ -45,4 +46,16 @@ test("approvalErrorMessage keeps the server's words where they say more", () => 
 
 test("approvalErrorMessage is null when the owner canceled the credential prompt", () => {
   assert.equal(approvalErrorMessage({ code: "elevation_canceled", status: 403, message: "Canceled" }), null);
+});
+
+test("approvalErrorMessage speaks of Warden for its requests", () => {
+  assert.equal(
+    approvalErrorMessage({ code: "expired", status: 410, message: "" }, "warden"),
+    "This request has expired. Warden asks again if the fix is still needed.",
+  );
+  assert.equal(
+    approvalErrorMessage({ code: "warden_disabled", status: 409, message: "" }, "warden"),
+    "Warden is turned off. Turn it on in Settings › Maintenance, then approve again.",
+  );
+  assert.equal(approvalErrorMessage({ code: "already_denied", status: 409, message: "" }, "warden"), "This request was already denied.");
 });

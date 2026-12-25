@@ -61,6 +61,11 @@ func New(d *server.Deps) (*Service, error) {
 		schemas: sdk.NewSchemaCache(), notify: d.Notify, origins: d.Cfg.Auth.Origins,
 	}
 	s.approvals = newApprovals(s)
+	if d.Approvals != nil {
+		prov := provider{s}
+		d.Approvals.Add(prov)
+		s.approvals.others = func() int { return d.Approvals.Waiting(prov) }
+	}
 	if s.notify != nil {
 		// Requests live in memory, so none survived a restart: their
 		// notifications are dealt with too.

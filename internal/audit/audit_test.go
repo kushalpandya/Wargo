@@ -134,3 +134,16 @@ func TestListActions(t *testing.T) {
 		t.Fatalf("wildcard action: %d", code)
 	}
 }
+
+func TestWriteFoldedNilDetailsMap(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	l := New(st, httpx.NewProxyTrust(nil))
+	var details map[string]any
+	for range 2 {
+		l.WriteFoldedAs(SourceWarden, Event{Action: "x.y", Details: details}, time.Hour)
+	}
+}

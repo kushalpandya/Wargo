@@ -24,7 +24,7 @@ const (
 )
 
 // expirable is the SQL condition for an item the retention limits apply to.
-const expirable = `(resolved_at IS NOT NULL OR category = '` + string(DownloadFinished) + `')`
+const expirable = `(resolved_at IS NOT NULL OR category IN ('` + string(DownloadFinished) + `', '` + string(WardenFixed) + `'))`
 
 // Occurrence is one happening of something worth a notification.
 type Occurrence struct {
@@ -43,9 +43,10 @@ type Occurrence struct {
 
 // Raise records o in Recent unless the same (category, key) has an item
 // that is not resolved yet (cleared or not), in which case it does nothing.
-// download.finished is a plain record that never resolves, so it is always
-// recorded: SetDownloads raises it once per download, and a torrent added
-// again is a new download.
+// download.finished and warden.fixed are plain records that never resolve,
+// so they are always recorded: SetDownloads raises download.finished once
+// per download (a torrent added again is a new download), and Warden
+// raises one warden.fixed per fix.
 // It reports whether the occurrence was due a push: its category mode is
 // push and it is not a baseline. Items are stored even while their category
 // is Off, so they show up if it is turned back on.
@@ -72,7 +73,7 @@ func (c *Center) Raise(ctx context.Context, o Occurrence) (pushed bool) {
 }
 
 func (c *Center) addLocked(ctx context.Context, o Occurrence) (bool, error) {
-	if o.Category != DownloadFinished {
+	if !o.Category.record() {
 		var one int
 		err := c.st.DB.QueryRowContext(ctx,
 			`SELECT 1 FROM notify_items WHERE category = ? AND key = ? AND resolved_at IS NULL LIMIT 1`,

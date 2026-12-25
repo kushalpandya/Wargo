@@ -400,7 +400,12 @@ func TestSettingsDefaultsAndValidation(t *testing.T) {
 		t.Fatalf("settings: %v", got)
 	}
 	for _, cat := range Categories {
-		if got[cat] != ModePush || e.c.Mode(cat) != ModePush {
+		want := ModePush
+		if cat == WardenFixed {
+			// Routine fixes only show in the panel.
+			want = ModeApp
+		}
+		if got[cat] != want || e.c.Mode(cat) != want {
 			t.Fatalf("%s defaults to %q", cat, got[cat])
 		}
 	}
@@ -522,5 +527,28 @@ func TestRetentionKeepsOpenProblems(t *testing.T) {
 	}
 	if disk(e.snap(t)) != nil {
 		t.Fatal("cleared disk item shown again")
+	}
+}
+
+// warden.fixed is a plain record like download.finished: the same key
+// twice is two items, and neither stays open.
+func TestWardenFixedIsARecord(t *testing.T) {
+	e := newTestCenter(t)
+	ctx := context.Background()
+	o := Occurrence{Category: WardenFixed, Key: "gluetun", Title: "Warden restarted gluetun"}
+	e.c.Raise(ctx, o)
+	e.c.Raise(ctx, o)
+	snap, err := e.c.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, it := range snap.Recent {
+		if it.Category == WardenFixed {
+			n++
+		}
+	}
+	if n != 2 {
+		t.Fatalf("got %d warden.fixed items, want 2", n)
 	}
 }

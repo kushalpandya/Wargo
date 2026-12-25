@@ -95,6 +95,8 @@ export interface Capabilities {
   };
   /** Agents over MCP (Settings › Agents). */
   mcp?: { enabled: boolean };
+  /** Warden (Settings › Maintenance): its main switch and the areas this server has. */
+  warden?: { enabled: boolean; areas: ("containers" | "processes" | "disk" | "network" | "security")[] };
   terminal?: { available: boolean; shell: string; tmux: boolean; sudo?: boolean; docker?: boolean; maxSessions?: number };
 }
 

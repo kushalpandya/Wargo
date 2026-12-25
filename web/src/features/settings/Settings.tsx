@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { Suspense, lazy, type ReactNode } from "react";
 import { Navigate, NavLink, useNavigate, useParams } from "react-router";
-import { Palette, Plug, ShieldCheck, SlidersHorizontal } from "lucide-react";
+import { Palette, Plug, ShieldCheck, SlidersHorizontal, Wrench } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { Select } from "@/components/ui/form";
 import { PageHeader, Spinner } from "@/components/ui/misc";
 
 const General = lazy(() => import("./General"));
+const Maintenance = lazy(() => import("./Maintenance"));
 const Appearance = lazy(() => import("./Appearance"));
 const Security = lazy(() => import("./Security"));
 const Integrations = lazy(() => import("./Integrations"));
@@ -20,6 +21,7 @@ interface Section {
 
 const sections: Section[] = [
   { id: "general", label: "General", icon: <SlidersHorizontal />, el: <General /> },
+  { id: "maintenance", label: "Maintenance", icon: <Wrench />, el: <Maintenance /> },
   { id: "appearance", label: "Appearance", icon: <Palette />, el: <Appearance /> },
   { id: "integrations", label: "Integrations", icon: <Plug />, el: <Integrations /> },
   { id: "security", label: "Security", icon: <ShieldCheck />, el: <Security /> },

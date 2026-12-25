@@ -18,6 +18,7 @@ func init() {
 			UpdateInterval: d.Cfg.Docker.UpdateCheckInterval.Duration,
 			OwnIcon:        ownIcon(),
 			Notify:         d.Notify,
+			Warden:         d.Warden,
 			Version:        server.Version,
 		}), nil
 	})

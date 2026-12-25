@@ -26,6 +26,7 @@ import (
 
 	"github.com/kushalpandya/wargo/internal/fsops"
 	"github.com/kushalpandya/wargo/internal/host"
+	"github.com/kushalpandya/wargo/internal/pkgcache"
 )
 
 var signals = map[string]syscall.Signal{
@@ -172,6 +173,10 @@ func Exec(args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error)
 		err = privdTrust(args[1:], stdin)
 	case "pkg-run":
 		return pkgRun(args[1:], stdout, stderr)
+	case "pacman-cache-trim":
+		err = pacmanCacheTrim(args[1:], stdout)
+	case "polkit-network":
+		err = polkitNetwork(args[1:])
 	default:
 		return 1, fmt.Errorf("unknown operation %q", args[0])
 	}
@@ -210,7 +215,7 @@ func kill(args []string) error {
 const maxPID = 1 << 22
 
 // ParsePID accepts a single process id: plain decimal digits, 2..maxPID.
-// Anything else is refused — in particular 0, 1, negative values (process
+// Anything else is refused, in particular 0, 1, negative values (process
 // groups, or -1 = every process) and values like 4294967295 that
 // strconv.Atoi accepts but the kernel's 32-bit pid_t truncates to -1.
 func ParsePID(s string) (int, error) {
@@ -636,6 +641,148 @@ func pkgRun(args []string, stdout, stderr io.Writer) (int, error) {
 	fmt.Fprintf(stdout, "\n%s%d\n", PkgExitMarker, code)
 	return code, nil
 }
+
+// pacman-cache-trim: removes stale cached pacman packages (the installed
+// version and one older one stay; packages no longer installed go
+// entirely), with their signatures. It works out the files itself with
+// the same rule Wargo previewed (internal/pkgcache), touches only regular
+// files directly in the cache folder, and prints what it removed.
+func pacmanCacheTrim(args []string, stdout io.Writer) error {
+	if len(args) != 0 {
+		return errors.New("usage: pacman-cache-trim")
+	}
+	cacheDir, err := host.Resolve(pkgcache.PacmanCache)
+	if err != nil {
+		return err
+	}
+	localDB, err := host.Resolve(pkgcache.PacmanLocalDB)
+	if err != nil {
+		return err
+	}
+	return trimPacman(cacheDir, localDB, stdout)
+}
+
+func trimPacman(cacheDir, localDB string, stdout io.Writer) error {
+	root, err := os.OpenRoot(cacheDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	stale, err := pkgcache.PlanIn(root, localDB)
+	if err != nil {
+		return err
+	}
+	var n int
+	var freed int64
+	for _, f := range stale {
+		info, err := root.Lstat(f.Name)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if err := root.Remove(f.Name); err != nil {
+			fmt.Fprintf(stdout, "could not remove %s: %v\n", f.Name, err)
+			continue
+		}
+		n++
+		freed += info.Size()
+		if sig, err := root.Lstat(f.Name + ".sig"); err == nil && sig.Mode().IsRegular() {
+			_ = root.Remove(f.Name + ".sig")
+		}
+		fmt.Fprintf(stdout, "removed %s\n", f.Name)
+	}
+	fmt.Fprintf(stdout, "%s%d %d\n", PacmanTrimMarker, n, freed)
+	return nil
+}
+
+// The polkit rule that lets Warden fix the network (Linux).
+const (
+	PolkitRulePath = "/etc/polkit-1/rules.d/49-wargo-warden.rules"
+	PolkitMarker   = "Installed by Wargo for Warden"
+)
+
+var userRe = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+
+// polkitRule allows user only the fixed network actions Warden takes:
+// reconnecting a device through NetworkManager or systemd-networkd, and
+// restarting NetworkManager, systemd-networkd or systemd-resolved.
+func polkitRule(user string) string {
+	return `// ` + PolkitMarker + `: it lets ` + user + ` reconnect the network and
+// restart the network services when Warden finds the network down.
+// Remove it from Wargo (Settings, Maintenance, Warden), or delete this file.
+polkit.addRule(function(action, subject) {
+    if (subject.user != "` + user + `") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    if (action.id == "org.freedesktop.NetworkManager.network-control" ||
+        action.id == "org.freedesktop.network1.reconfigure") {
+        return polkit.Result.YES;
+    }
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        action.lookup("verb") == "restart") {
+        var unit = action.lookup("unit");
+        if (unit == "NetworkManager.service" || unit == "systemd-networkd.service" ||
+            unit == "systemd-resolved.service") {
+            return polkit.Result.YES;
+        }
+    }
+    return polkit.Result.NOT_HANDLED;
+});
+`
+}
+
+// polkit-network install <user> | remove: writes or removes the rule.
+func polkitNetwork(args []string) error {
+	install := len(args) == 2 && args[0] == "install"
+	if !install && (len(args) != 1 || args[0] != "remove") {
+		return errors.New("usage: polkit-network install <user> | remove")
+	}
+	// The name goes into the rule's JavaScript, so it is checked first.
+	if install && (!userRe.MatchString(args[1]) || args[1] == "root") {
+		return fmt.Errorf("invalid user %q", args[1])
+	}
+	if runtime.GOOS != "linux" {
+		return errors.New("polkit-network is for Linux")
+	}
+	dir, err := host.Resolve(filepath.Dir(PolkitRulePath))
+	if err != nil {
+		return fmt.Errorf("polkit is not installed: %w", err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("polkit is not installed: %w", err)
+	}
+	defer root.Close()
+	if install {
+		return writeReplace(root, filepath.Base(PolkitRulePath), []byte(polkitRule(args[1])))
+	}
+	return removePolkitRule(root, filepath.Base(PolkitRulePath))
+}
+
+// removePolkitRule deletes name only if it is a regular file starting
+// with PolkitMarker, so it never removes a rule Wargo did not write.
+func removePolkitRule(root *os.Root, name string) error {
+	info, err := root.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !info.Mode().IsRegular() {
+		return errors.New("not a file Wargo wrote")
+	}
+	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	head := make([]byte, 256)
+	n, _ := io.ReadFull(f, head)
+	f.Close()
+	if !bytes.Contains(head[:n], []byte(PolkitMarker)) {
+		return errors.New("not a file Wargo wrote")
+	}
+	return root.Remove(name)
+}
+
+// PacmanTrimMarker starts pacman-cache-trim's last line: "<files> <bytes>".
+const PacmanTrimMarker = "WARGO_PACMAN_TRIM "
 
 // PrivdCredentialsPath is where wargo-privd keeps trusted passkeys.
 const PrivdCredentialsPath = "/var/lib/wargo-privd/credentials.json"

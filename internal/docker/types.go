@@ -325,20 +325,24 @@ type inspect struct {
 	} `json:"Config"`
 	HostConfig struct {
 		NetworkMode   string `json:"NetworkMode"`
+		PidMode       string `json:"PidMode"`
 		RestartPolicy struct {
 			Name              string `json:"Name"`
 			MaximumRetryCount int    `json:"MaximumRetryCount"`
 		} `json:"RestartPolicy"`
-		Privileged   bool                     `json:"Privileged"`
-		CapAdd       []string                 `json:"CapAdd"`
-		NanoCpus     int64                    `json:"NanoCpus"`
-		CPUShares    int64                    `json:"CpuShares"`
-		Memory       int64                    `json:"Memory"`
-		MemorySwap   int64                    `json:"MemorySwap"`
-		PidsLimit    *int64                   `json:"PidsLimit"`
-		CpusetCpus   string                   `json:"CpusetCpus"`
-		Devices      []json.RawMessage        `json:"Devices"`
-		LogConfig    struct{ Type string }    `json:"LogConfig"`
+		Privileged bool              `json:"Privileged"`
+		CapAdd     []string          `json:"CapAdd"`
+		NanoCpus   int64             `json:"NanoCpus"`
+		CPUShares  int64             `json:"CpuShares"`
+		Memory     int64             `json:"Memory"`
+		MemorySwap int64             `json:"MemorySwap"`
+		PidsLimit  *int64            `json:"PidsLimit"`
+		CpusetCpus string            `json:"CpusetCpus"`
+		Devices    []json.RawMessage `json:"Devices"`
+		LogConfig  struct {
+			Type   string            `json:"Type"`
+			Config map[string]string `json:"Config"`
+		} `json:"LogConfig"`
 		PortBindings map[string][]portBinding `json:"PortBindings"`
 		Binds        []string                 `json:"Binds"`
 		Mounts       []struct {

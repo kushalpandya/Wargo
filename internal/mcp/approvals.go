@@ -18,6 +18,7 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/kushalpandya/wargo/internal/approvals"
 	"github.com/kushalpandya/wargo/internal/audit"
 	"github.com/kushalpandya/wargo/internal/auth"
 	"github.com/kushalpandya/wargo/internal/elevate"
@@ -27,10 +28,10 @@ import (
 
 // The states of a pending request.
 const (
-	StatePending  = "pending"
-	StateApproved = "approved"
-	StateDenied   = "denied"
-	StateExpired  = "expired"
+	StatePending  = approvals.StatePending
+	StateApproved = approvals.StateApproved
+	StateDenied   = approvals.StateDenied
+	StateExpired  = approvals.StateExpired
 )
 
 const (
@@ -49,13 +50,16 @@ const (
 // maxPending bounds the requests waiting at once, and maxAgentPending
 // those of one agent (variables for tests).
 var (
-	maxPending      = 50
-	maxAgentPending = 10
+	maxPending      = approvals.MaxPending
+	maxAgentPending = approvals.MaxSourcePending
 )
 
 // Pending is an agent's request waiting for the owner, and what came of it.
 type Pending struct {
-	ID      string         `json:"id"`
+	ID string `json:"id"`
+	// Source is always "agent" (approvals.SourceAgent): the shared
+	// approval page tells sources apart by it.
+	Source  string         `json:"source"`
 	Agent   audit.AgentRef `json:"agent"`
 	AgentID string         `json:"agentId"`
 	Tool    string         `json:"tool"`
@@ -101,6 +105,9 @@ type Approvals struct {
 
 	mu    sync.Mutex
 	items map[string]*approval
+	// others counts the requests of other sources (Warden) waiting, which
+	// share maxPending; nil counts none.
+	others func() int
 }
 
 func newApprovals(s *Service) *Approvals {
@@ -146,12 +153,16 @@ func (a *Approvals) Create(ctx context.Context, spec ToolSpec, args any, method,
 	}
 	// Expired requests stop counting first.
 	a.sweep()
+	others := 0
+	if a.others != nil {
+		others = a.others()
+	}
 	// One lock from the checks to the insert, so two calls at once can
 	// neither both pass the caps nor both create the same request. The
 	// audit write happens under it too: the request needs its Ref before
 	// anyone can see it.
 	a.mu.Lock()
-	waiting, mine := 0, 0
+	waiting, mine := others, 0
 	for _, e := range a.items {
 		if e.p.State != StatePending {
 			continue
@@ -174,6 +185,7 @@ func (a *Approvals) Create(ctx context.Context, spec ToolSpec, args any, method,
 	now := a.now()
 	p := Pending{
 		ID:      base64.RawURLEncoding.EncodeToString(b),
+		Source:  approvals.SourceAgent,
 		Agent:   audit.AgentRef{ID: c.agent.ID, Name: c.agent.Name, Tool: spec.Name},
 		AgentID: c.agent.ID, Tool: spec.Name, Args: argsJSON,
 		Method: method, Path: path, Body: bodyJSON, Summary: summary,
@@ -342,12 +354,9 @@ func (a *Approvals) denyAgent(r *http.Request, id string) {
 	}
 }
 
-// credentialAnswer says whether a handler's error code means it wants a
-// (different) credential and did nothing: the browser's elevation dialog
-// asks and sends the approval again, so the request stays pending.
-func credentialAnswer(code string) bool {
-	return code == "elevation_required" || code == "elevation_failed" || code == "throttled"
-}
+// credentialAnswer: the browser's elevation dialog asks and sends the
+// approval again, so the request stays pending.
+var credentialAnswer = approvals.CredentialAnswer
 
 // Approve runs request id for the owner's request r: the stored method,
 // path and body, unchanged, under the agent's identity, with r's
@@ -594,3 +603,37 @@ func (s *Service) Run(ctx context.Context) {
 		}
 	}
 }
+
+// provider serves the agents' requests on the shared approval API
+// (approvals.Registry).
+type provider struct{ s *Service }
+
+func (p provider) Items() []approvals.Item {
+	list := p.s.approvals.List()
+	out := make([]approvals.Item, 0, len(list))
+	for _, x := range list {
+		out = append(out, approvals.Item{ID: x.ID, Source: x.Source, Who: x.Agent.Name, Summary: x.Summary, Created: x.Created, Expires: x.Expires, State: x.State})
+	}
+	return out
+}
+
+func (p provider) View(id string) (any, bool) { return p.s.approvals.Get(id) }
+
+// Approve answers with the request as it now is, or with the handler's
+// own error when it wants a credential, as handleApprove does.
+func (p provider) Approve(r *http.Request, id string) (any, error) {
+	resp, err := p.s.approvals.Approve(r, id)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Err != nil && credentialAnswer(resp.Err.Code) {
+		return nil, resp.Err
+	}
+	v, ok := p.s.approvals.Get(id)
+	if !ok {
+		return nil, errNoRequest
+	}
+	return v, nil
+}
+
+func (p provider) Deny(r *http.Request, id string) (any, error) { return p.s.approvals.Deny(r, id) }

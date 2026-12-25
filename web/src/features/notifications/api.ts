@@ -14,7 +14,10 @@ export type Category =
   | "updates.found"
   | "download.error"
   | "disk.full"
-  | "agent.approval";
+  | "agent.approval"
+  | "warden.fixed"
+  | "warden.problem"
+  | "warden.approval";
 
 export type Mode = "off" | "app" | "push";
 
