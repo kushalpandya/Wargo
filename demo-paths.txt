@@ -1,5 +1,9 @@
 /api/*
 /api/appearance
+/api/approvals
+/api/approvals/:id
+/api/approvals/:id/approve
+/api/approvals/:id/deny
 /api/audit
 /api/audit/:id
 /api/audit/:id/log
@@ -62,9 +66,6 @@
 /api/mcp/agents
 /api/mcp/agents/:id
 /api/mcp/approvals
-/api/mcp/approvals/:id
-/api/mcp/approvals/:id/approve
-/api/mcp/approvals/:id/deny
 /api/mcp/settings
 /api/notifications
 /api/notifications/clear
@@ -102,6 +103,10 @@
 /api/transmission/torrents
 /api/transmission/torrents/:id
 /api/transmission/torrents/:id/:action
+/api/warden/containers/:name
+/api/warden/network
+/api/warden/network/permission
+/api/warden/settings
 /api/weather
 /api/weather/search
 /api/weather/settings
