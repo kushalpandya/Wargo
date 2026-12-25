@@ -42,6 +42,7 @@ const (
 	// apart from how to reach it.
 	keyTransmissionPrefs = "integrations.transmission.prefs"
 	healthTTL            = 30 * time.Second
+	healthTimeout        = 5 * time.Second
 	// Topic carries the Transmission torrent list while subscribed.
 	Topic = "transmission"
 )
@@ -348,6 +349,13 @@ func checkProwlarr(ctx context.Context, c *prowlarr.Client) (version string, tc 
 	return st.Version, tc, nil
 }
 
+// probeContext bounds a health check without tying it to the request that
+// started it: the result is cached for everyone, so a closed tab must not
+// record the server as down.
+func probeContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), healthTimeout)
+}
+
 // prowlarrHealth returns cached health (refreshing when stale).
 func (s *Service) prowlarrHealth(ctx context.Context, force bool) *health {
 	h := &s.pwHealth
@@ -364,7 +372,7 @@ func (s *Service) prowlarrHealth(ctx context.Context, force bool) *health {
 	if c == nil {
 		return h
 	}
-	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	cctx, cancel := probeContext(ctx)
 	defer cancel()
 	v, tc, err := checkProwlarr(cctx, c)
 	if err != nil {
@@ -390,7 +398,7 @@ func (s *Service) transmissionHealth(ctx context.Context, force bool) *health {
 	if c == nil {
 		return h
 	}
-	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	cctx, cancel := probeContext(ctx)
 	defer cancel()
 	sess, err := c.Session(cctx)
 	if err != nil {

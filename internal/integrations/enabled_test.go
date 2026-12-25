@@ -94,6 +94,18 @@ func TestProwlarrDisableKeepsSettings(t *testing.T) {
 	}
 }
 
+func TestHealthOutlivesRequest(t *testing.T) {
+	fp := newFakeProwlarr(t, true)
+	cfg := config.Config{}
+	cfg.Integrations.Prowlarr = config.Prowlarr{URL: fp.URL, APIKey: "secretkey0123456789"}
+	h := newHarness(t, cfg)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, v := h.s.Prowlarr().Capabilities(ctx); v.(map[string]any)["available"] != true {
+		t.Fatalf("canceled request: %v", v)
+	}
+}
+
 func TestTransmissionDisablePausesPoller(t *testing.T) {
 	h, ft := newWatchHarness(t)
 	h.s.downloads = &countingSink{}

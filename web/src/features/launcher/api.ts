@@ -61,11 +61,12 @@ export function useSaveLauncherSettings() {
 
 /**
  * Whether a tile can be shown here: Torrents needs Prowlarr or Transmission
- * (the tile stays in the editor, so its place in the order is kept).
+ * switched on, reachable or not (the tile stays in the editor, so its place
+ * in the order is kept).
  */
 export function useTileAvailable(): (t: Tile) => boolean {
   const { data: caps } = useCapabilities();
-  const torrents = !!(caps?.prowlarr?.available || caps?.transmission?.available);
+  const torrents = !!(caps?.prowlarr?.configured || caps?.transmission?.configured);
   return (t) => t.builtin !== "torrents" || torrents;
 }
 

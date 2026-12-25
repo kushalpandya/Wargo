@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/kushalpandya/wargo/internal/httpx"
 )
@@ -123,7 +122,7 @@ func (s *Service) mediaHealth(ctx context.Context, ms *mediaServer, force bool) 
 		h.err = err.Error()
 		return h
 	}
-	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	cctx, cancel := probeContext(ctx)
 	defer cancel()
 	v, err := ms.check(cctx, st.URL, sec)
 	h.version = v
